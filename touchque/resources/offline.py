@@ -8,9 +8,14 @@ from typing import Any, Dict, List, Optional, Union
 
 from ..http_client import HttpClient
 from ..exceptions import TouchqueAPIException
+from .risk_evidence import risk_evidence_body
 
 _CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 _DEVICE_CODE_LENGTH = 10
+# Refusals in the API's error shape ({code, reason?, blockedBy?}): the code is the result's ``reason``,
+# and the API's ``blockedBy`` ('action', 'risk', 'geo_policy'...) its ``detail``; without ``blockedBy``,
+# an API ``reason`` other than the code ('action', 'risk') is the ``detail``.
+_REFUSAL_CODES = ('passkey_required', 'phone_not_attested', 'blocked')
 # a-z to A-Z (ASCII only); spaces, tabs, line breaks and dashes dropped.
 _DEVICE_CODE_TABLE = str.maketrans('abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', ' \t\n\r\f\v-')
 
@@ -47,12 +52,27 @@ class Offline:
         require_number_match: bool = False,
         qr_format: Optional[str] = None,
         include_qr_terminal: bool = False,
+        device_risk_request_id: Optional[str] = None,
+        device_risk: Optional[str] = None,
+        client_signals: Optional[str] = None,
+        security_changes: Optional[Dict[str, Any]] = None,
+        context: Optional[Dict[str, Any]] = None,
+        passkey_capable: bool = False,
     ) -> Dict[str, Any]:
         """Issues an offline QR challenge. Returns
         ``{challengeId, qr, qrFormat, qrDataUrl, expiresAt, expiresInSeconds, totpAvailable}``
         (+ ``challengeCode`` when number matching applies: print it under the QR; the
         phone offers it among two decoys and the user taps the match).
         ``details`` is REQUIRED for critical action types.
+
+        The QR is a sign-in like a push: pass what the page sent
+        (``device_risk_request_id``, ``client_signals``, ``device_risk``) and your
+        ``security_changes`` and ``context`` as you would to ``login.request``; the
+        answer has ``caseCode``, ``reasons`` and ``riskLevel``. Refusals raise
+        ``TouchqueAPIException``: 403 ``passkey_required`` (``reason`` ``'action'``
+        or ``'risk'``), ``phone_not_attested`` or ``blocked`` (``reason``
+        ``'action'``), and 503 ``risk_unavailable``
+        (``TouchqueRiskUnavailableException``).
 
         ``request_id`` is the push this QR is a fallback for: once the phone REJECTS it the QR
         is dead (no new QR is issued, a code for the old one is refused with ``request_rejected``),
@@ -65,6 +85,11 @@ class Offline:
         (``TQ2.``); the answer's ``qrFormat`` says which format ``qr`` is.
         ``include_qr_terminal=True`` adds ``qrTerminal``: the QR drawn with Unicode half blocks
         (lines separated by ``\\n``), ready to print in a terminal (``None`` when it could not be drawn).
+
+        ``passkey_capable=True``: your page can run a passkey ceremony for this sign-in. When the
+        risk check asks for a phishing-resistant approval and the user has a passkey, Touchque then
+        refuses the QR with 403 ``passkey_required`` (``reason`` ``'risk'``) so the page runs the
+        passkey instead; without it the QR keeps a number to match. Sent only when ``True``.
         """
         body: Dict[str, Any] = {'externalUsername': external_username, 'type': type}
         if details is not None:
@@ -85,28 +110,57 @@ class Offline:
             body['qrFormat'] = qr_format
         if include_qr_terminal:
             body['includeQrTerminal'] = True
+        if passkey_capable is True:
+            body['passkeyCapable'] = True
+        body.update(risk_evidence_body(device_risk_request_id, device_risk, client_signals, security_changes, context))
         return self._http.post('/offline/challenge', body)
 
     def verify(self, challenge_id: str, code: str) -> Dict[str, Any]:
         """Verifies the 7-character code shown on the phone. Never raises for
         a wrong/expired/used code — check ``approved``; ``reason`` is one of
         ``invalid_code | locked | expired | used | unknown_challenge |
-        request_rejected | too_many_failures | device_not_enrolled``.
+        request_rejected | too_many_failures | device_not_enrolled |
+        passkey_required | phone_not_attested | blocked``. For the last three,
+        ``detail`` says what lay behind it when the API names it (``'action'``:
+        one of your Touchque Actions, ``'risk'``: the risk check) and
+        ``caseCode`` is the refusal's case code. A 503 ``risk_unavailable``
+        raises ``TouchqueRiskUnavailableException``.
         """
         return self._not_approved_as_result(
             lambda: self._http.post('/offline/verify', {'challengeId': challenge_id, 'code': code})
         )
 
     def verify_totp(self, external_username: str, code: str, type: str = 'LOGIN',
-                     client_ip: Optional[str] = None, request_id: Optional[str] = None) -> Dict[str, Any]:
+                     client_ip: Optional[str] = None, request_id: Optional[str] = None,
+                     user_agent: Optional[str] = None, device_risk_request_id: Optional[str] = None,
+                     device_risk: Optional[str] = None, client_signals: Optional[str] = None,
+                     security_changes: Optional[Dict[str, Any]] = None,
+                     context: Optional[Dict[str, Any]] = None, passkey_capable: bool = False) -> Dict[str, Any]:
         """Verifies the rolling time-based code (no QR scan needed). Refused
         for critical action types. ``request_id``: the push this sign-in belongs
-        to — a code is refused (``request_rejected``) once the phone rejected it."""
+        to — a code is refused (``request_rejected``) once the phone rejected it.
+
+        Like ``challenge()``, it takes the end user's ``user_agent`` and the
+        page's evidence (``device_risk_request_id``, ``client_signals`` ...) and
+        answers ``caseCode``, ``reasons`` and ``riskLevel``. A refusal is
+        ``{'approved': False, 'reason', 'detail'?}`` (``passkey_required`` with
+        ``detail`` ``'action'`` or ``'risk'``, ``phone_not_attested``,
+        ``blocked``); a 503 ``risk_unavailable`` raises
+        ``TouchqueRiskUnavailableException``.
+
+        ``passkey_capable=True``: your page can run a passkey ceremony for this
+        sign-in; only then does a passkey the risk check asks for refuse the code
+        (``passkey_required``, ``detail`` ``'risk'``). Sent only when ``True``."""
         body: Dict[str, Any] = {'externalUsername': external_username, 'code': code, 'type': type}
         if client_ip is not None:
             body['clientIp'] = client_ip
+        if user_agent:
+            body['userAgent'] = user_agent
         if request_id is not None:
             body['requestId'] = request_id
+        if passkey_capable is True:
+            body['passkeyCapable'] = True
+        body.update(risk_evidence_body(device_risk_request_id, device_risk, client_signals, security_changes, context))
         return self._not_approved_as_result(lambda: self._http.post('/offline/totp/verify', body))
 
     def totp_verifiers(self, external_usernames: List[str], scope: Dict[str, str],
@@ -279,9 +333,22 @@ class Offline:
             return call()
         except TouchqueAPIException as err:
             if err.status is not None and err.status < 500:
-                return {
+                # A refusal in the API's {code, reason} shape: the code is the reason, and the
+                # API's reason ('action', 'risk') says what lay behind it.
+                code = err.code if err.code in _REFUSAL_CODES else None
+                reason = err.reason if isinstance(err.reason, str) and err.reason else None
+                out = {
                     'approved': False,
-                    'reason': err.reason or err.code or (err.data or {}).get('error'),
+                    'reason': code or reason or err.code or (err.data or {}).get('error'),
                     'attemptsLeft': err.attempts_left,
                 }
+                # POST /offline/totp/verify names what refused the code in blockedBy.
+                blocked_by = err.data.get('blockedBy') if isinstance(err.data, dict) else None
+                if isinstance(blocked_by, str) and blocked_by:
+                    out['detail'] = blocked_by
+                elif code and reason and reason != code:
+                    out['detail'] = reason
+                if err.case_code:
+                    out['caseCode'] = err.case_code
+                return out
             raise

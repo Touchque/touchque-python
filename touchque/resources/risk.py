@@ -8,12 +8,16 @@ with a passkey) that carried the browser's device-bound key proof
 fresh proof from the same browser answers ``prompt: False`` when nothing about
 the sign-in is new. ``risk.check`` sends nothing to the phone.
 """
+import re
 from typing import Any, Dict, List, Optional
 
 from ..exceptions import TouchqueConfigException
 from ..http_client import HttpClient
+from .risk_evidence import device_risk_request_id_of
 
 _ASSURANCE = ('high', 'normal', 'low')
+# A correlation id Touchque accepts back as parent_correlation_id.
+_CORRELATION_ID = re.compile(r'[A-Za-z0-9._:-]{8,128}')
 
 
 def parse_risk_check(raw: Any) -> Dict[str, Any]:
@@ -25,6 +29,8 @@ def parse_risk_check(raw: Any) -> Dict[str, Any]:
     ``reasons`` become ``[]`` (entries without a string ``code`` are dropped, a
     missing ``text`` is ``''``), an unknown or missing ``assurance`` is
     ``'normal'``, and ``silentMode`` is ``'shadow'`` or ``'enforce'``.
+    ``correlationId`` is kept only in the shape Touchque takes back
+    (8-128 characters of A-Z, a-z, 0-9, ``.``, ``_``, ``:``, ``-``).
     """
     body = raw if isinstance(raw, dict) else {}
     reasons: List[Dict[str, str]] = []
@@ -44,6 +50,10 @@ def parse_risk_check(raw: Any) -> Dict[str, Any]:
     # "Why?": the check's case code (K7P-2QX), to show the user.
     if isinstance(body.get('caseCode'), str):
         out['caseCode'] = body['caseCode']
+    # The check's id: the push that follows names it as its parent_correlation_id.
+    correlation_id = body.get('correlationId')
+    if isinstance(correlation_id, str) and _CORRELATION_ID.fullmatch(correlation_id):
+        out['correlationId'] = correlation_id
     return out
 
 
@@ -69,14 +79,18 @@ class Risk:
     ) -> Dict[str, Any]:
         """Should this sign-in ask the phone? Sends nothing to the phone.
 
-        Returns ``{'prompt', 'reasons', 'assurance', 'silentMode'}``. Skip the
-        push only when ``prompt`` is ``False``; on any error, ask as usual::
+        Returns ``{'prompt', 'reasons', 'assurance', 'silentMode'}``, with
+        ``caseCode`` and ``correlationId`` when the answer has them. Skip the
+        push only when ``prompt`` is ``False``; on any error, ask as usual. The
+        push that follows is the same sign-in: pass the check's
+        ``correlationId`` as its ``parent_correlation_id`` (within 10 minutes)::
 
             browser_proof = request.headers.get('X-Touchque-Browser')
             risk = tq.risk.check(user, client_ip=ip, browser_proof=browser_proof)
             if risk['prompt'] is False:
                 return sign_in(user)  # known browser, nothing new
-            tq.login.request(user, type='LOGIN', browser_proof=browser_proof)
+            tq.login.request(user, type='LOGIN', browser_proof=browser_proof,
+                             parent_correlation_id=risk.get('correlationId'))
 
         :param type: the action the user is about to do (default ``'LOGIN'``).
             A critical action always asks.
@@ -94,7 +108,9 @@ class Risk:
             SDK's tag or collect call), passed through untouched; optional. A device
             signal is never silent.
         :param device_risk_request_id: the Touchque Device Risk identification (from
-            the Device Risk SDK's tag or identify call); optional, preferred.
+            the Device Risk SDK's tag: its ``touchque_request_id`` field or ``X-Touchque-Device``
+            header, or its identify call); optional, preferred. Sent whenever it is a string, cut
+            to 64 characters; ``''`` says the page should have carried one and did not.
         """
         if not external_username:
             raise TouchqueConfigException('risk.check() needs the user (external_username)')
@@ -111,8 +127,9 @@ class Risk:
             payload['clientSignals'] = client_signals
         if device_risk:
             payload['deviceRisk'] = device_risk
-        if device_risk_request_id:
-            payload['deviceRiskRequestId'] = device_risk_request_id
+        request_id = device_risk_request_id_of(device_risk_request_id)
+        if request_id is not None:
+            payload['deviceRiskRequestId'] = request_id
         if max_age_seconds is not None:
             payload['maxAgeSeconds'] = max_age_seconds
         if context:

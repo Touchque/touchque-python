@@ -306,3 +306,10 @@ def test_mobile_recovery_and_assist_event_constants_match_the_backend():
     assist = ["OPENED", "ENDED", "CHECK_PASSED", "CHECK_FAILED", "UNFROZEN", "CLAIM_CONFIRMED", "CLAIM_UNVERIFIED"]
     for name in ["RECOVERY_" + s for s in recovery] + ["ASSIST_" + s for s in assist]:
         assert getattr(WebhookEvents, name) == name
+
+
+def test_a_login_result_carries_risk_level_next_to_risk_score():
+    vec = next(v for v in _WH_FIXTURE["vectors"] if "riskLevel" in v["payload"])
+    wh = Webhook(Config(api_key="tq_x", api_secret=_WH_FIXTURE["secret"]))
+    result = wh.verify(vec["delivered_body"], tolerance_seconds=0)
+    assert (result["riskLevel"], result["riskScore"]) == ("medium", 0.3)

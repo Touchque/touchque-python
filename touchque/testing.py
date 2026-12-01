@@ -45,6 +45,7 @@ from . import client as _client_module
 from .client import Touchque
 from .config import Config
 from .http_client import HttpClient, _build_query
+from .resources.action_types import ACTION_TYPE_CATEGORIES
 from .steps import _iso_from_ms, _iso_ms
 
 __all__ = ['FakeTouchque', 'FakeClient']
@@ -150,6 +151,10 @@ class FakeTouchque(Touchque):
     how long a first-time QR works (5 minutes, like the API). The offline code
     is ``'ABCD123'`` and the time-based code ``'123456'``.
 
+    Like the API, the answers carry ``riskLevel`` (``risk_level``: ``'low'``
+    by default, ``'medium'`` with ``number_match``; each request keeps its
+    own) and every silent sign-in check a fresh ``correlationId``.
+
     ``setups`` lists the first-time QRs made (``auth.generate_secret`` and
     ``reset_secret``, the guard's and the relay's included): ``user``,
     ``secret``, ``clientIp`` and ``userAgent`` as your app sent them (``None``
@@ -173,6 +178,8 @@ class FakeTouchque(Touchque):
         self.auto_approve = auto_approve
         #: Ask for the number '47' on every push.
         self.number_match = number_match
+        #: The ``riskLevel`` the answers carry; None: ``'medium'`` with ``number_match``, else ``'low'``.
+        self.risk_level: Optional[str] = None
         #: How long a first-time QR works, in ms.
         self.secret_ttl_ms = 300000
         #: The approval requests made so far, oldest first.
@@ -189,6 +196,8 @@ class FakeTouchque(Touchque):
         self._challenges: Dict[str, Dict[str, Any]] = {}
         self._action_types: Dict[str, Dict[str, Any]] = {}
         self._seq = 0
+        # Its own counter, so request and challenge ids number as they did before.
+        self._risk_seq = 0
         self._replaced: Any = _NOT_INSTALLED
         # Signs the guard tokens only: nothing leaves the process.
         super().__init__(Config(api_key='tq_fake_key', api_secret='fake_secret', base_url='http://localhost'))
@@ -274,6 +283,9 @@ class FakeTouchque(Touchque):
     def _find(self, request_id: Optional[str]) -> Optional[Dict[str, Any]]:
         return next((r for r in self.requests if r['id'] == request_id), None)
 
+    def _risk_level(self) -> str:
+        return self.risk_level or ('medium' if self.number_match else 'low')
+
     def _answer(self, method: str, url: str, body: Any) -> _Answer:
         path = urlsplit(url).path
         with self._lock:
@@ -294,13 +306,13 @@ class FakeTouchque(Touchque):
             'id': '00000000-0000-4000-8000-%012d' % self._seq, 'user': user, 'type': b.get('type'),
             'referenceId': b.get('referenceId'), 'details': b.get('details'), 'status': 'PENDING',
             'consumed': False, 'challengeCode': number, 'confirmedVia': None,
-            'expiresAt': _iso_from_ms(_now_ms() + 30000),
+            'expiresAt': _iso_from_ms(_now_ms() + 30000), 'riskLevel': self._risk_level(),
         }
         if self.auto_approve:
             r['status'], r['confirmedVia'] = 'CONFIRMED', 'DEVICE'
         self.requests.append(r)
         return 200, {'message': 'Request sent', 'requestId': r['id'], 'challengeCode': number,
-                     'expiresAt': r['expiresAt'], 'caseCode': 'K7P-2QX'}
+                     'expiresAt': r['expiresAt'], 'caseCode': 'K7P-2QX', 'riskLevel': r['riskLevel']}
 
     @staticmethod
     def _approval(r: Dict[str, Any]) -> Dict[str, Any]:
@@ -317,9 +329,9 @@ class FakeTouchque(Touchque):
         r = self._find(request_id)
         if r is None:
             return 404, {'code': 'not_found'}
-        # Like the API: the request's live expiry, which the guard's polls carry.
+        # Like the API: the request's live expiry, which the guard's polls carry, and its risk level.
         return 200, {'status': r['status'], 'consumed': r['consumed'], 'expiresAt': r['expiresAt'],
-                     **self._approval(r)}
+                     'riskLevel': r['riskLevel'], **self._approval(r)}
 
     def _login_consume(self, b: Dict[str, Any], request_id: str) -> _Answer:
         r = self._find(request_id)
@@ -400,7 +412,8 @@ class FakeTouchque(Touchque):
         self._challenges[challenge_id] = {'user': b.get('externalUsername'), 'type': b.get('type'), 'used': False,
                                           'requestId': rid}
         out = {'challengeId': challenge_id, 'qr': 'TQ2.fake', 'qrDataUrl': 'data:image/png;base64,OFFLINE',
-               'expiresAt': _iso_from_ms(_now_ms() + 120000), 'expiresInSeconds': 120, 'totpAvailable': True}
+               'expiresAt': _iso_from_ms(_now_ms() + 120000), 'expiresInSeconds': 120, 'totpAvailable': True,
+               'caseCode': 'QRC-2QX', 'riskLevel': self._risk_level()}
         number = (follows or {}).get('challengeCode') or ('47' if b.get('requireNumberMatch') is True else None)
         if number:
             out['challengeCode'] = number
@@ -429,20 +442,35 @@ class FakeTouchque(Touchque):
             return 410, {'approved': False, 'reason': 'request_rejected'}
         if b.get('code') != self.totp_code:
             return 401, {'approved': False, 'reason': 'invalid_code'}
-        return 200, {'approved': True, 'externalUsername': b.get('externalUsername')}
+        return 200, {'approved': True, 'externalUsername': b.get('externalUsername'), 'caseCode': 'TTP-2QX',
+                     'riskLevel': self._risk_level()}
 
     def _risk_check(self, b: Dict[str, Any]) -> _Answer:
-        # Silent sign-ins: the fake always asks the phone.
+        # Silent sign-ins: the fake always asks the phone. Every check has its own id: the push that
+        # follows may name it as its parentCorrelationId.
         reason = ({'code': 'new_browser', 'text': 'This browser has not been approved on the phone for this account'}
                   if b.get('browserProof') else
                   {'code': 'no_browser_key', 'text': 'No device-bound browser key was presented'})
+        self._risk_seq += 1
         return 200, {'prompt': True, 'reasons': [reason], 'assurance': 'normal', 'silentMode': 'enforce',
-                     'caseCode': 'CHK-2QX'}
+                     'caseCode': 'CHK-2QX', 'correlationId': '00000000-0000-4000-c000-%012d' % self._risk_seq}
 
     def _define_action_type(self, b: Dict[str, Any]) -> _Answer:
+        # The category as the API checks it: omitted keeps the stored one, None (or '') clears it.
+        category = (self._action_types.get(b.get('type')) or {}).get('category')
+        if 'category' in b:
+            v = b['category'].strip().lower() if isinstance(b['category'], str) else b['category']
+            if v is None or v == '':
+                category = None
+            elif isinstance(v, str) and v in ACTION_TYPE_CATEGORIES:
+                category = v
+            else:
+                return 400, {'code': 'invalid_request', 'field': 'category',
+                             'error': 'category must be one of %s, or null' % ', '.join(ACTION_TYPE_CATEGORIES)}
         self._seq += 1
         defined = {'id': 'at-%d' % self._seq, 'type': b.get('type'), 'name': b.get('name'),
-                   'description': b.get('description') or '', 'critical': bool(b.get('critical')), 'active': True}
+                   'description': b.get('description') or '', 'critical': bool(b.get('critical')), 'active': True,
+                   'category': category}
         self._action_types[b.get('type')] = defined
         return 200, defined
 

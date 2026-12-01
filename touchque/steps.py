@@ -67,15 +67,28 @@ def _why(res: Dict[str, Any]) -> Dict[str, Any]:
 def start(client: 'Touchque', action: str, user: str, details: Optional[LoginDetails] = None,
           reference_id: Optional[str] = None, ip: Optional[str] = None, user_agent: Optional[str] = None,
           enroll: bool = True, browser_proof: Optional[str] = None,
-          context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Starts an approval for `action` — never waits.
+          context: Optional[Dict[str, Any]] = None, device_risk_request_id: Optional[str] = None,
+          parent_correlation_id: Optional[str] = None, passkey_capable: bool = False) -> Dict[str, Any]:
+    """Starts an approval for `action` — never waits. Raises
+    ``TouchqueRiskUnavailableException`` (retryable, ``retry_after``,
+    ``case_code``) when the risk check gave no verdict and the workspace
+    refuses then; the guards answer it as 503 ``unavailable`` with
+    ``retryAfter``.
 
     ``enroll=False``: a user with no phone linked gets
     ``{'state': 'enroll', 'reason': 'enrollment_off'}`` instead of a first-time QR.
 
     ``browser_proof`` (silent sign-ins): the browser's device-bound key proof
     (``X-Touchque-Browser``), passed through untouched. Once the user
-    approves, Touchque knows this browser."""
+    approves, Touchque knows this browser.
+
+    ``device_risk_request_id``: the page's Device risk identification, as it
+    came (``touchque_request_id`` or ``X-Touchque-Device``): sent whenever it is
+    a string (``''`` says the page should have carried one and did not), cut to
+    64 characters. ``parent_correlation_id``: the silent check (or passkey
+    step-up) this push follows: its ``correlationId``. ``passkey_capable``:
+    your page can run the passkey step (``state: 'passkey_required'``) for this
+    request."""
     if not user:
         raise TouchqueConfigException('start() needs the user id')
     norm = normalize_details(details)
@@ -83,6 +96,8 @@ def start(client: 'Touchque', action: str, user: str, details: Optional[LoginDet
         res = client.login.request(
             user, type=action, reference_id=reference_id, client_ip=ip, user_agent=user_agent,
             details=norm or None, browser_proof=browser_proof, context=context,
+            device_risk_request_id=device_risk_request_id, parent_correlation_id=parent_correlation_id,
+            passkey_capable=passkey_capable is True,
         )
         canary = res.get('canary')
         canary = {'url': canary['url']} if isinstance(canary, dict) and isinstance(canary.get('url'), str) else None

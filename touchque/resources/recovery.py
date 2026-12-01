@@ -18,6 +18,7 @@ from urllib.parse import quote
 
 from ..exceptions import TouchqueConfigException
 from ..http_client import HttpClient
+from .risk_evidence import risk_evidence_body
 
 OPEN_STATUSES = ('AWAITING_DEVICE', 'VOUCHING', 'COOLING')
 
@@ -59,12 +60,24 @@ class Recovery:
         cool_off_minutes: Optional[int] = None,
         details: Optional[List[Dict[str, str]]] = None,
         notice_details: Optional[List[Dict[str, str]]] = None,
+        device_risk_request_id: Optional[str] = None,
+        device_risk: Optional[str] = None,
+        client_signals: Optional[str] = None,
+        security_changes: Optional[Dict[str, Any]] = None,
+        context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Starts moving the user to a new phone. Call it only after the first
         factor. Raises TouchqueAPIException with ``code`` ``not_enough_vouchers``,
-        ``recovery_in_progress``, ``blocked``, ``frozen`` or ``rate_limited``::
+        ``recovery_in_progress``, ``blocked`` (``reason`` ``'risk'`` or
+        ``'action'``), ``frozen`` or ``rate_limited``, and
+        ``TouchqueRiskUnavailableException`` (503 ``risk_unavailable``) when the
+        risk check cannot answer and your workspace refuses then. Pass what the
+        reset page sent (``device_risk_request_id``, ``client_signals`` ...) and
+        your ``security_changes`` and ``context`` as you would to
+        ``login.request``; the answer has ``caseCode`` and ``riskLevel``::
 
-            r = tq.recovery.start(user, client_ip=ip, display_name='Ada')
+            r = tq.recovery.start(user, client_ip=ip, display_name='Ada',
+                                  device_risk_request_id=request.form.get('touchque_request_id'))
             show_qr(r['bindUri'])  # the new phone scans it
         """
         if not external_username:
@@ -86,6 +99,7 @@ class Recovery:
             payload['details'] = details
         if notice_details:
             payload['noticeDetails'] = notice_details
+        payload.update(risk_evidence_body(device_risk_request_id, device_risk, client_signals, security_changes, context))
         return self._http.post('/recovery/start', payload)
 
     def status(self, recovery_id: str) -> Dict[str, Any]:

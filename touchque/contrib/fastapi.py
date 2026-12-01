@@ -57,8 +57,8 @@ from fastapi.responses import JSONResponse, Response
 
 from ..client import Touchque
 from ..guard import (
-    ErrorBody, SilentSignIn, _custom_body, _error_body_failed, _refusal, guard_input_from_headers, run_guard,
-    silent_input_from_headers,
+    DeviceRiskSource, ErrorBody, SilentSignIn, _custom_body, _error_body_failed, _refusal, device_risk_input,
+    guard_input_from_headers, run_guard, silent_input_from_headers,
 )
 from ..guard import guard_response as _guard_response
 from ..relay import RELAY_ROUTES, RelayHandler
@@ -123,6 +123,9 @@ def RequireTouchque(  # noqa: N802 — reads as a dependency factory, PascalCase
     silent_sign_in: SilentSignIn = False,
     context: Optional[Callable[[Request], Any]] = None,
     error_body: Optional[ErrorBody] = None,
+    device_risk: DeviceRiskSource = None,
+    device_risk_required: bool = False,
+    passkey_capable: bool = False,
 ) -> Callable[[Request], Any]:
     """
     ``client``: default ``get_default_client()``, built from ``TQ_API_KEY`` /
@@ -146,6 +149,21 @@ def RequireTouchque(  # noqa: N802 — reads as a dependency factory, PascalCase
 
     ``context``: for your Touchque Actions only (``event.context``), e.g. the
     user's roles. Never shown on the phone.
+
+    ``device_risk``: the page's Device risk identification. Default: the
+    ``X-Touchque-Device`` header (``@touchque/web`` sends it), forwarded as it
+    came on a new attempt (the push and the silent check). The body is never
+    read here, so your route still gets it: to forward a form's
+    ``touchque_request_id``, read it yourself (a callable, sync or async,
+    given the request). ``False`` forwards nothing.
+    ``device_risk_required=True``: this route's pages always carry the Device
+    risk tag, so a request without the identification is sent as ``''``
+    (``device_identification_missing``, measured only).
+
+    ``passkey_capable=True``: your page runs the passkey step (``@touchque/web``
+    with the relay router mounted): when Touchque's risk check asks for a
+    phishing-resistant approval and the user has a passkey, the step is the
+    passkey instead of a push. Default ``False``.
 
     ``error_body``: your app's own error shape for the refusals (401, 403,
     408, 423, 429, 500, 503), e.g.
@@ -176,12 +194,24 @@ def RequireTouchque(  # noqa: N802 — reads as a dependency factory, PascalCase
         ctx = context(request) if context else None
         if hasattr(ctx, '__await__'):
             ctx = await ctx
+        headers_in = guard_input_from_headers(lambda name: request.headers.get(name))
+        own = None
+        if callable(device_risk):
+            own = device_risk(request)
+            if hasattr(own, '__await__'):
+                own = await own
+        # Header only: reading the body here would take it from your route.
+        headers_in['device_risk'] = device_risk_input(
+            request, (lambda _req: own) if callable(device_risk) else device_risk, device_risk_required,
+            lambda: [headers_in['device_risk']],
+        )
 
         result = await anyio.to_thread.run_sync(lambda: run_guard(
             tq, uid, action, details=det, reference_id=ref, context=ctx,
             ip=request.client.host if request.client else None,
             user_agent=request.headers.get('user-agent'),
-            **guard_input_from_headers(lambda name: request.headers.get(name)),
+            passkey_capable=passkey_capable is True,
+            **headers_in,
             **silent_input_from_headers(silent_sign_in, lambda name: request.headers.get(name)),
         ))
         if 'approved' in result:

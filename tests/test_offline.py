@@ -286,3 +286,127 @@ def test_device_packs_against_the_fake_api(fake_api):
     with pytest.raises(TouchqueAPIException) as disabled:
         tq.offline.issue_device_pack("jane@acme.com", {"id": "pc-2", "name": "KIOSK"}, "kiosk")
     assert disabled.value.status == 403
+
+
+def test_challenge_and_verify_totp_send_the_pages_evidence_like_login_request():
+    http = MagicMock()
+    off = Offline(http)
+    evidence = {"device_risk_request_id": "dre_" + "c" * 70, "device_risk": "REPORT", "client_signals": "cs1",
+                "security_changes": {"device": datetime(2026, 11, 22, 9, 30, tzinfo=timezone.utc)}, "context": {"plan": "pro"}}
+    sent = {"deviceRiskRequestId": "dre_" + "c" * 60, "deviceRisk": "REPORT", "clientSignals": "cs1",
+            "securityChanges": {"device": "2026-11-22T09:30:00+00:00"}, "context": {"plan": "pro"}}
+    http.post.return_value = {"challengeId": "c1", "challengeCode": "47", "caseCode": "K7P-2QX", "riskLevel": "medium",
+                              "reasons": [{"code": "critical_action", "text": "The action is critical"}]}
+    ch = off.challenge("a@b.com", type="WITHDRAW", **evidence)
+    http.post.assert_called_once_with("/offline/challenge", {"externalUsername": "a@b.com", "type": "WITHDRAW", **sent})
+    assert (ch["caseCode"], ch["riskLevel"], ch["reasons"][0]["code"]) == ("K7P-2QX", "medium", "critical_action")
+
+    http.post.reset_mock()
+    http.post.return_value = {"approved": True, "externalUsername": "a@b.com", "caseCode": "K7P-2QX", "riskLevel": "low"}
+    ok = off.verify_totp("a@b.com", "123456", user_agent="UA", device_risk_request_id="")
+    http.post.assert_called_once_with("/offline/totp/verify", {"externalUsername": "a@b.com", "code": "123456", "type": "LOGIN",
+                                                               "userAgent": "UA", "deviceRiskRequestId": ""})
+    assert ok == {"approved": True, "externalUsername": "a@b.com", "caseCode": "K7P-2QX", "riskLevel": "low"}
+
+
+def test_the_codes_refusals_name_what_refused_it_in_blocked_by_as_the_api_answers():
+    from touchque.exceptions import api_exception
+    http = MagicMock()
+    off = Offline(http)
+
+    def refused(data):
+        return api_exception("refused", status=403, code=data.get("code"), reason=data.get("reason"),
+                             data=data, case_code=data.get("caseCode"))
+
+    http.post.side_effect = refused({"approved": False, "code": "passkey_required", "reason": "passkey_required",
+                                     "blockedBy": "action", "caseCode": "REF-USE"})
+    assert off.verify_totp("a@b.com", "123456") == {"approved": False, "reason": "passkey_required", "attemptsLeft": None,
+                                                     "detail": "action", "caseCode": "REF-USE"}
+    http.post.side_effect = refused({"approved": False, "code": "passkey_required", "reason": "passkey_required", "blockedBy": "risk"})
+    assert off.verify_totp("a@b.com", "123456")["detail"] == "risk"
+    http.post.side_effect = refused({"approved": False, "reason": "blocked", "blockedBy": "geo_policy"})
+    assert off.verify_totp("a@b.com", "123456") == {"approved": False, "reason": "blocked", "attemptsLeft": None, "detail": "geo_policy"}
+    # The risk engine's own refusal names nothing.
+    http.post.side_effect = refused({"approved": False, "reason": "blocked"})
+    assert off.verify_totp("a@b.com", "123456") == {"approved": False, "reason": "blocked", "attemptsLeft": None}
+
+
+def test_a_refusal_in_the_apis_error_shape_is_the_reason_with_what_lay_behind_it():
+    from touchque.exceptions import TouchqueRiskUnavailableException, api_exception
+    http = MagicMock()
+    off = Offline(http)
+
+    def refused(status, data):
+        return api_exception(data.get("error") or "refused", status=status, code=data.get("code"), reason=data.get("reason"),
+                             data=data, case_code=data.get("caseCode"))
+
+    http.post.side_effect = refused(403, {"code": "passkey_required", "reason": "action", "error": "passkey_required", "caseCode": "REF-USE"})
+    assert off.verify_totp("a@b.com", "123456") == {"approved": False, "reason": "passkey_required", "attemptsLeft": None,
+                                                     "detail": "action", "caseCode": "REF-USE"}
+    http.post.side_effect = refused(403, {"code": "passkey_required", "reason": "risk"})
+    assert off.verify_totp("a@b.com", "123456")["detail"] == "risk"
+    http.post.side_effect = refused(403, {"code": "phone_not_attested", "error": "phone_not_attested"})
+    assert off.verify_totp("a@b.com", "123456") == {"approved": False, "reason": "phone_not_attested", "attemptsLeft": None}
+    http.post.side_effect = refused(403, {"code": "blocked", "reason": "action"})
+    res = off.verify("c1", "AAAAAAA")
+    assert (res["reason"], res["detail"]) == ("blocked", "action")
+    # The older shape keeps its reason; a code alone is still named.
+    http.post.side_effect = refused(403, {"reason": "passkey_required"})
+    assert off.verify_totp("a@b.com", "123456") == {"approved": False, "reason": "passkey_required", "attemptsLeft": None}
+    http.post.side_effect = refused(403, {"code": "some_new_refusal"})
+    assert off.verify_totp("a@b.com", "123456")["reason"] == "some_new_refusal"
+    http.post.side_effect = refused(503, {"code": "risk_unavailable", "retryAfter": 30, "caseCode": "REF-USE"})
+    with pytest.raises(TouchqueRiskUnavailableException):
+        off.verify_totp("a@b.com", "123456")
+
+
+def test_the_qr_and_the_code_against_the_fake_api_carry_the_evidence_and_refuse_like_the_api(fake_api):
+    from touchque import Config, Touchque, TouchqueRiskUnavailableException
+
+    fake_api.link("a@b.com")
+    tq = Touchque(Config(api_key="tq_test_key", api_secret="test_secret", base_url=fake_api.base_url))
+    ch = tq.offline.challenge("a@b.com", type="SEND_MONEY", details={"Amount": "5"}, require_number_match=True,
+                              device_risk_request_id="", client_signals="cs1", context={"plan": "pro"})
+    assert fake_api.last_body("/offline/challenge") == {"externalUsername": "a@b.com", "type": "SEND_MONEY", "details": {"Amount": "5"},
+                                                        "requireNumberMatch": True, "deviceRiskRequestId": "", "clientSignals": "cs1",
+                                                        "context": {"plan": "pro"}}
+    assert (ch["challengeCode"], ch["caseCode"], ch["riskLevel"]) == ("47", "QRC-2QX", "low")
+    assert [r["code"] for r in ch["reasons"]] == ["critical_action"]
+    ok = tq.offline.verify_totp("a@b.com", "123456", user_agent="UA", device_risk_request_id="dre_" + "z" * 90)
+    assert fake_api.last_body("/offline/totp/verify")["deviceRiskRequestId"] == "dre_" + "z" * 60
+    assert ok == {"approved": True, "externalUsername": "a@b.com", "caseCode": "TTP-2QX", "riskLevel": "low"}
+
+    fake_api.opts(passkeyRequired="action")
+    res = tq.offline.verify_totp("a@b.com", "123456")
+    assert (res["approved"], res["reason"], res["detail"], res["caseCode"]) == (False, "passkey_required", "action", "REF-USE")
+    with pytest.raises(TouchqueAPIException) as err:
+        tq.offline.challenge("a@b.com")
+    assert (err.value.status, err.value.code, err.value.reason) == (403, "passkey_required", "action")
+    fake_api.opts(passkeyRequired=None, phoneNotAttested=True)
+    assert tq.offline.verify_totp("a@b.com", "123456")["reason"] == "phone_not_attested"
+    with pytest.raises(TouchqueAPIException) as err:
+        tq.offline.issue_device_pack("a@b.com", {"id": "pc-1", "name": "LAPTOP"}, "jane")
+    assert (err.value.status, err.value.code) == (403, "phone_not_attested")
+    fake_api.opts(phoneNotAttested=None, actionDeny=True)
+    res = tq.offline.verify_totp("a@b.com", "123456")
+    assert (res["reason"], res["detail"]) == ("blocked", "action")
+    fake_api.opts(actionDeny=None, riskUnavailable=True)
+    with pytest.raises(TouchqueRiskUnavailableException) as err:
+        tq.offline.challenge("a@b.com")
+    assert (err.value.status, err.value.retry_after, err.value.retryable, err.value.case_code) == (503, 30, True, "REF-USE")
+    with pytest.raises(TouchqueRiskUnavailableException):
+        tq.offline.verify_totp("a@b.com", "123456")
+
+
+def test_challenge_and_verify_totp_send_passkey_capable_only_when_true(fake_api):
+    from touchque import Config, Touchque
+    tq = Touchque(Config(api_key='tq_test_key', api_secret='test_secret', base_url=fake_api.base_url))
+    fake_api.link('jane@acme.com')
+    tq.offline.challenge('jane@acme.com', passkey_capable=True)
+    assert fake_api.last_body('/offline/challenge')['passkeyCapable'] is True
+    tq.offline.challenge('jane@acme.com')
+    assert 'passkeyCapable' not in fake_api.last_body('/offline/challenge')
+    tq.offline.verify_totp('jane@acme.com', 'ABCDEFG', passkey_capable=True)
+    assert fake_api.last_body('/offline/totp/verify')['passkeyCapable'] is True
+    tq.offline.verify_totp('jane@acme.com', 'ABCDEFG')
+    assert 'passkeyCapable' not in fake_api.last_body('/offline/totp/verify')

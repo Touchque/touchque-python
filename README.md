@@ -277,8 +277,14 @@ whether it is critical. Define each one once, in the dashboard (**Developers →
 or from code:
 
 ```python
-tq.action_types.define("SEND_MONEY", name="Send money", critical=True)
+tq.action_types.define("SEND_MONEY", name="Send money", critical=True, category="payment")
 ```
+
+`category` groups the action type statistics in the dashboard: one of `ACTION_TYPE_CATEGORIES`
+(`sign_in`, `payment`, `transfer`, `account`, `security`, `data_access`, `admin`, `other`; case does not
+matter). `None` clears it and leaving it out keeps what the dashboard has; any other value raises
+`TouchqueAPIException` (400 `invalid_request`, `data['field'] == 'category'`). `define()` and `list()` return
+`ActionType` dicts, with `category` a string or `None`. A request still names only its action type.
 
 The guard refuses what is not ready. A name that is not defined is a setup error
 (`TouchqueConfigException`, "Unknown action …"): the guard answers 500 with `reason: 'misconfigured'`. A type
@@ -688,7 +694,73 @@ tq.risk.forget_browsers(user)                  # all; or thumbprint=... for one
 
 Forget a user's browsers after a password reset or a "sign out everywhere". `risk.check` reads the answer
 fail-closed (`parse_risk_check`): `prompt` is `False` only when Touchque answered the boolean `false`; malformed
-`reasons` become `[]` and a missing `assurance` is `'normal'`.
+`reasons` become `[]` and a missing `assurance` is `'normal'`. With `login.request`, pass the check's
+`correlationId` as `parent_correlation_id` on the push that follows (see below).
+
+## Risk level, Device risk and one sign-in across calls
+
+**`riskLevel` instead of a score.** Approvals and decisions say how risky Touchque's risk engine found them in one
+word: `low` (allowed without number matching), `medium` (number matching for a signal that is not a blind spot),
+`high` (a hard signal), `critical` (the engine refused it), `unknown` (the only friction is a blind spot, such as no
+usable address) or `unavailable` (no verdict). It is in the answers of `login.request`, `login.status`,
+`webauthn.primary_verify`, `offline.challenge`, `offline.verify_totp` and `recovery.start`, and in the login-result
+webhooks. `riskScore`, where an answer still has it, is a capped sum of the risk flags' weights, not a probability:
+compare `riskLevel`. Older servers leave it out.
+
+**The page's Device risk identification.** With the Device risk tag on the page, the form carries
+`touchque_request_id`, or the request the `X-Touchque-Device` header. Pass it as it came as
+`device_risk_request_id` to `login.request`, `risk.check`, `offline.challenge`, `offline.verify_totp`,
+`webauthn.primary_verify` and `recovery.start`: it is sent whenever it is a string, cut to 64 characters. `''` says
+the page should have carried one and did not (`device_identification_missing`, measured only); leave it out (`None`)
+on pages without the tag. The offline QR and code, passkey sign-in and recovery also take `client_signals`,
+`device_risk`, `security_changes` and `context`, as `login.request` does, so your workspace's access rules and
+Actions see the same evidence on every channel.
+
+**One sign-in across calls.** `risk.check` answers `correlationId`, and so does `webauthn.primary_verify` when it
+asks for a step-up. Pass it as `parent_correlation_id` on the `login.request` that follows for the same user, within
+10 minutes: Touchque's risk engine then reads them as one sign-in (any other value is ignored). Set
+`passkey_capable=True` when your page can run a passkey ceremony for the request: when the risk check asks for a
+phishing-resistant approval and the user has a passkey, the request then waits for the passkey (`requiresPasskey`)
+instead of a push.
+
+```python
+device_risk_request_id = request.form.get('touchque_request_id') or request.headers.get('X-Touchque-Device')
+passed = tq.webauthn.primary_verify(attempt_id, response, client_ip=request.remote_addr,
+                                    user_agent=request.headers.get('User-Agent'),
+                                    device_risk_request_id=device_risk_request_id)
+if passed.get('requiresStepUp'):
+    push = tq.login.request(passed['externalUsername'], type='LOGIN', client_ip=request.remote_addr,
+                            device_risk_request_id=device_risk_request_id,
+                            parent_correlation_id=passed.get('correlationId'), passkey_capable=True)
+    print(push.get('riskLevel'), push.get('caseCode'))  # 'medium', 'K7P-2QX'
+```
+
+**The adapters do it for you.** `require_touchque` (Flask, Django) and the relay (`RelayHandler`, so the Flask
+Blueprint, the Django URLs and the FastAPI router) forward the page's identification by themselves: the body's
+`touchque_request_id` first (Flask `request.form` or a JSON body, Django `request.POST` or a JSON body, the relay's
+JSON body), then the `X-Touchque-Device` header (`@touchque/web` sends it). FastAPI's `RequireTouchque` reads the
+header only, so your route still gets the body. A new attempt sends it on the push and on the silent check (polls
+send nothing), and the push after a silent check is linked to it. The relay says it can run the passkey step
+(`passkeyCapable`); set `passkey_capable=True` on `require_touchque` or `RequireTouchque` when your page runs it
+(`@touchque/web` with the relay mounted). Passkey sign-in forwards the identification too; the offline routes need
+none (Touchque links the push the QR follows). `offline.challenge()` and `offline.verify_totp()` take
+`passkey_capable=True` as well: only then does a passkey the risk check asks for refuse the QR or the code.
+
+```python
+@app.post('/transfer')
+@require_touchque('SEND_MONEY',
+                  device_risk_required=True,   # these pages always carry the tag: a missing identification is sent as ''
+                  passkey_capable=True)        # the page runs @touchque/web's passkey step (relay mounted)
+def transfer(): ...
+
+touchque_relay_blueprint(tq, get_user_id=..., device_risk=lambda req: session.get('device_request_id'))
+RequireTouchque('SEND_MONEY', device_risk=False)  # forward nothing
+```
+
+**When the risk check cannot answer.** Your workspace decides (App user policy, "When the risk check cannot
+answer"): ask with number matching (the default), refuse critical actions, or refuse. A refusal raises
+`TouchqueRiskUnavailableException` (503 `risk_unavailable`): `retryable` is `True`, try again after `retry_after`
+seconds, and show `case_code` if it keeps happening. The silent check never refuses: it asks.
 
 ## Never Locked Out (lost, dead or new phone)
 
@@ -730,7 +802,8 @@ except TouchqueAPIException as err:
         show(f'Tell your support team: {err.case_code}')
 ```
 
-`caseCode` is in the `login.request` and `risk.check` answers and every step (the guard keeps it while it waits);
+`caseCode` is in the `login.request` and `risk.check` answers, the answers of the offline QR and code, passkey
+sign-in and `recovery.start`, and every step (the guard keeps it while it waits);
 `TouchqueAPIException.case_code` carries it on refusals.
 
 ## Blocking `verify()` and number matching
@@ -894,6 +967,8 @@ are the context manager's two halves).
   `path`, `body`): what your app asked Touchque, in order.
 - Offline approval: the code is `ABCD123`, the time-based code `123456`. Calls outside the step-up
   (recovery, agents …) raise `TouchqueAPIException` 404. `FakeClient` is another name for it.
+- Like the API, the answers carry `riskLevel` (`tq.risk_level`; by default `'low'`, `'medium'` with
+  `number_match`), and each silent sign-in check its own `correlationId`.
 
 ## Errors
 
@@ -901,6 +976,16 @@ All SDK errors extend `TouchqueException`: `TouchqueAPIException`,
 `TouchqueNetworkException`, `TouchqueRejectedException`,
 `TouchqueTimeoutException`, `TouchqueWebhookSignatureException`,
 `TouchqueConfigException`.
+
+Refusals to branch on are in `TouchqueErrorCodes` (`err.code`; `err.reason` says by what):
+`risk_unavailable` (503: the risk check could not answer and your workspace refuses then; a
+`TouchqueRiskUnavailableException`, still a `TouchqueAPIException`, with `retryable` `True` and
+`retry_after`), `phone_not_attested` (403: your workspace accepts only an attested phone here),
+`passkey_required` (403, `reason` `'action'`: one of your Touchque Actions, or `'risk'`: the risk check),
+`blocked` (403, `reason` `'action'`, `'risk'`, `'geo_policy'`, `'access_policy'`…) and
+`requested_by_not_allowed` (400: a platform-only field). `offline.verify()` and `offline.verify_totp()`
+return these as `{'approved': False, 'reason', 'detail'?}` (`detail`: what lay behind it), except
+`risk_unavailable`, which they raise.
 
 A feature your organization cannot use here raises a `TouchqueFeatureException` (still a `TouchqueAPIException`, status 403) with `feature` (`device_risk`, `ai_agents`…) and `feature_reason`: `TouchqueFeatureNotInPlanException`, `TouchqueFeatureReadOnlyException` or `TouchqueFeatureOffException` — not in its plan (an owner or admin adds it in the Touchque dashboard), being turned off (reads work for 14 days, changes are refused) or switched off on this Touchque deployment.
 

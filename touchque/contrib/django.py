@@ -44,7 +44,10 @@ from django.urls import re_path
 from django.views.decorators.csrf import csrf_exempt as _csrf_exempt
 
 from ..client import Touchque
-from ..guard import ErrorBody, SilentSignIn, guard_input_from_headers, run_guard, silent_input_from_headers
+from ..guard import (
+    DeviceRiskSource, ErrorBody, SilentSignIn, device_risk_field, device_risk_input, guard_input_from_headers, run_guard,
+    silent_input_from_headers,
+)
 from ..guard import guard_response as _guard_response
 from ..relay import RelayHandler
 from ..steps import LoginDetails
@@ -85,6 +88,9 @@ def require_touchque(
     silent_sign_in: SilentSignIn = False,
     context: Optional[Callable[[HttpRequest], Optional[Dict[str, Any]]]] = None,
     error_body: Optional[ErrorBody] = None,
+    device_risk: DeviceRiskSource = None,
+    device_risk_required: bool = False,
+    passkey_capable: bool = False,
 ) -> Callable:
     """
     ``client``: default ``get_default_client()``, built from ``TQ_API_KEY`` /
@@ -110,6 +116,21 @@ def require_touchque(
     ``context``: for your Touchque Actions only (``event.context``), e.g. the
     user's roles. Never shown on the phone.
 
+    ``device_risk``: the page's Device risk identification. Default: the
+    ``touchque_request_id`` field of ``request.POST`` (a form; the tag fills
+    it), then of a JSON body, then the ``X-Touchque-Device`` header
+    (``@touchque/web`` sends it), forwarded as it came on a new attempt (the
+    push and the silent check). ``False`` forwards nothing; a callable (given
+    the request) is your own source. ``device_risk_required=True``: this
+    route's pages always carry the Device risk tag, so a request without the
+    identification is sent as ``''`` (``device_identification_missing``,
+    measured only).
+
+    ``passkey_capable=True``: your page runs the passkey step (``@touchque/web``
+    with the relay URLs mounted): when Touchque's risk check asks for a
+    phishing-resistant approval and the user has a passkey, the step is the
+    passkey instead of a push. Default ``False``.
+
     ``error_body``: your app's own error shape for the refusals (401, 403,
     408, 423, 429, 500, 503), e.g.
     ``error_body=lambda r: {'message': r['message'], 'code': r['code']}``.
@@ -128,13 +149,19 @@ def require_touchque(
         @functools.wraps(view)
         def wrapped(request: HttpRequest, *args: Any, **kwargs: Any) -> Any:
             uid = user_of(request)
+            headers_in = guard_input_from_headers(lambda name: request.headers.get(name))
+            headers_in['device_risk'] = device_risk_input(
+                request, device_risk, device_risk_required,
+                lambda: [_form_field(request), _json_field(request), headers_in['device_risk']],
+            )
             result = run_guard(
                 tq, uid, action,
                 details=details(request) if details else None,
                 reference_id=reference_id(request) if reference_id else None,
                 context=context(request) if context else None,
                 ip=request.META.get('REMOTE_ADDR'), user_agent=request.META.get('HTTP_USER_AGENT'),
-                **guard_input_from_headers(lambda name: request.headers.get(name)),
+                passkey_capable=passkey_capable is True,
+                **headers_in,
                 **silent_input_from_headers(silent_sign_in, lambda name: request.headers.get(name)),
             )
             if 'approved' in result:
@@ -160,6 +187,26 @@ def _json_body(request: HttpRequest) -> Any:
     try:
         return json.loads(request.body)
     except ValueError:
+        return None
+
+
+def _json_field(request: HttpRequest) -> Any:
+    """A JSON body's ``touchque_request_id``; ``None`` when the body cannot be
+    read (too large, or the view's middleware already read the stream)."""
+    try:
+        return device_risk_field(_json_body(request))
+    except Exception:  # noqa: BLE001 - the view gets the same error when it reads the body
+        return None
+
+
+def _form_field(request: HttpRequest) -> Any:
+    """The form's ``touchque_request_id`` (``request.POST``), only for a form
+    body: anything else is left unread for the view."""
+    if request.content_type not in ('application/x-www-form-urlencoded', 'multipart/form-data'):
+        return None
+    try:
+        return device_risk_field(request.POST)
+    except Exception:  # noqa: BLE001 - a body Django cannot parse carries no identification
         return None
 
 

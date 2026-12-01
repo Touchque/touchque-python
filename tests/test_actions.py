@@ -115,3 +115,33 @@ def test_action_type_second_thought_and_a_look_alike_destination(fake_api):
     r = tq.login.request('payee@example.com', 'LOGIN',
                          destination={'kind': 'iban', 'value': 'TR33 0006 1005 1978 6000 0013 26', 'known': ['TR33 0006 1005 1978 6457 8413 26']})
     assert r['destination'] == {'known': False, 'lookalike': [{'field': 'iban', 'reason': 'same_start_and_end', 'similarTo': 'TR33…1326'}]}
+
+
+def test_action_type_category(fake_api):
+    from touchque import ACTION_TYPE_CATEGORIES
+    from touchque.exceptions import TouchqueAPIException
+    assert ACTION_TYPE_CATEGORIES == ('sign_in', 'payment', 'transfer', 'account', 'security', 'data_access', 'admin', 'other')
+    tq = client_for(fake_api)
+
+    t = tq.action_types.define('PAYOUT', name='Payout', category='payment')
+    assert fake_api.calls()[-1]['body'] == {'type': 'PAYOUT', 'name': 'Payout', 'category': 'payment'}
+    assert t['category'] == 'payment'
+
+    t = tq.action_types.define('PAYOUT', name='Payout')  # omitted: keeps it
+    assert 'category' not in fake_api.calls()[-1]['body']
+    assert t['category'] == 'payment'
+    assert [a['category'] for a in tq.action_types.list() if a['type'] == 'PAYOUT'] == ['payment']
+
+    t = tq.action_types.define('PAYOUT', name='Payout', category='Transfer')  # case does not matter
+    assert fake_api.calls()[-1]['body']['category'] == 'Transfer' and t['category'] == 'transfer'
+
+    t = tq.action_types.define('PAYOUT', name='Payout', category=None)  # None clears it
+    assert fake_api.calls()[-1]['body']['category'] is None
+    assert t['category'] is None
+    assert [a['category'] for a in tq.action_types.list() if a['type'] == 'PAYOUT'] == [None]
+
+    with pytest.raises(TouchqueAPIException) as err:
+        tq.action_types.define('PAYOUT', name='Payout', category='shopping')
+    assert err.value.status == 400 and err.value.code == 'invalid_request'
+    assert err.value.data['field'] == 'category'
+    assert 'category must be one of' in str(err.value)

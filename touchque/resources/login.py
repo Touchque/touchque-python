@@ -1,6 +1,5 @@
 import logging
 import time
-from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Union
 
 # Label -> value, or an ordered list of {'label': ..., 'value': ...}.
@@ -8,6 +7,7 @@ LoginDetails = Union[Dict[str, Union[str, int, float]], List[Dict[str, Any]]]
 from urllib.parse import quote
 from ..http_client import HttpClient
 from ..exceptions import TouchqueTimeoutException, TouchqueRejectedException, TouchquePasskeyRequiredError, TouchqueConfigException
+from .risk_evidence import device_risk_request_id_of, security_changes_body as _security_changes_body
 
 logger = logging.getLogger('touchque')
 
@@ -15,24 +15,11 @@ SECURITY_CHANGE_KINDS = ('password', 'mfa', 'device', 'email', 'phone')
 DESTINATION_KINDS = ('iban', 'account', 'wallet', 'address', 'payee')
 
 
-def _security_changes_body(changes: Dict[str, Any]) -> Dict[str, Any]:
-    """datetimes go out as ISO 8601 (a naive one is taken as UTC); strings and epoch milliseconds as given."""
-    out: Dict[str, Any] = {}
-    for kind, at in changes.items():
-        if at is None:
-            continue
-        if isinstance(at, datetime):
-            out[kind] = (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).isoformat()
-        else:
-            out[kind] = at
-    return out
-
-
 class Login:
     def __init__(self, http: HttpClient):
         self._http = http
 
-    def request(self, external_username: str, type: str = 'LOGIN', reference_id: Optional[str] = None, client_ip: Optional[str] = None, user_agent: Optional[str] = None, require_biometric: bool = False, require_number_match: bool = False, details: Optional[LoginDetails] = None, browser_proof: Optional[str] = None, context: Optional[Dict[str, Any]] = None, challenge_digits: Optional[int] = None, expires_in: Optional[int] = None, client_signals: Optional[str] = None, security_changes: Optional[Dict[str, Any]] = None, destination: Optional[Dict[str, Any]] = None, locale: Optional[str] = None, qr_pairing: Optional[str] = None, device_risk: Optional[str] = None, device_risk_request_id: Optional[str] = None, reply: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def request(self, external_username: str, type: str = 'LOGIN', reference_id: Optional[str] = None, client_ip: Optional[str] = None, user_agent: Optional[str] = None, require_biometric: bool = False, require_number_match: bool = False, details: Optional[LoginDetails] = None, browser_proof: Optional[str] = None, context: Optional[Dict[str, Any]] = None, challenge_digits: Optional[int] = None, expires_in: Optional[int] = None, client_signals: Optional[str] = None, security_changes: Optional[Dict[str, Any]] = None, destination: Optional[Dict[str, Any]] = None, locale: Optional[str] = None, qr_pairing: Optional[str] = None, device_risk: Optional[str] = None, device_risk_request_id: Optional[str] = None, reply: Optional[Dict[str, Any]] = None, parent_correlation_id: Optional[str] = None, passkey_capable: bool = False) -> Dict[str, Any]:
         """
         Request a 2FA login/approval from the user's mobile device.
 
@@ -68,12 +55,35 @@ class Login:
         asked, once, with number matching, for the user it scanned for.
 
         ``device_risk_request_id``: the Touchque Device Risk identification (from
-        the Device Risk SDK's tag or identify call); optional, for this account
-        only. Or ``device_risk``: the Touchque Device Risk report (from the
-        Device Risk SDK's tag or collect call), passed through untouched;
-        optional. Used only when your workspace turned Device risk on: its
-        signals only ever ask for more, and a device your admin marked "step up
-        always" asks at once.
+        the Device Risk SDK's tag: its ``touchque_request_id`` form field or the
+        ``X-Touchque-Device`` header, or its identify call), for this account only.
+        Or ``device_risk``: the Touchque Device Risk report (from the Device Risk
+        SDK's tag or collect call), passed through untouched; optional. Used only
+        when your workspace turned Device risk on: its signals only ever ask for
+        more, and a device your admin marked "step up always" asks at once. Pass
+        the identification as it came: it is sent whenever it is a string, cut to
+        64 characters, and ``''`` says the page should have carried one and did
+        not (``device_identification_missing``, measured only). Leave it out
+        (``None``) on pages without the tag.
+
+        ``parent_correlation_id``: the sign-in this request belongs to, the
+        ``correlationId`` of the ``risk.check`` (or the passkey sign-in step-up)
+        that came before it for the same user, within 10 minutes. Touchque's risk
+        engine then reads them as one sign-in; any other value is ignored.
+
+        ``passkey_capable=True``: your page can run a passkey ceremony for this
+        request (``@touchque/web`` ``passkeys.approveLogin``). When Touchque's risk
+        check asks for a phishing-resistant approval and the user has a passkey,
+        the request then waits for the passkey (``requiresPasskey``) instead of a
+        push. Sent only when True.
+
+        The answer has ``caseCode``, ``reasons`` and ``riskLevel``: how risky
+        Touchque's risk engine found the request, in one word (``low``,
+        ``medium``, ``high``, ``critical``, ``unknown`` or ``unavailable``; absent
+        from older servers). A 503 ``risk_unavailable`` (the risk check could not
+        answer and your workspace refuses then) raises
+        ``TouchqueRiskUnavailableException``: retryable after ``retry_after``
+        seconds.
 
         ``client_signals``: the end user's page check from ``@touchque/web``
         (``startClientSignals().encode()``), passed through untouched. A browser
@@ -127,8 +137,13 @@ class Login:
             payload['clientSignals'] = client_signals
         if device_risk:
             payload['deviceRisk'] = device_risk
-        if device_risk_request_id:
-            payload['deviceRiskRequestId'] = device_risk_request_id
+        request_id = device_risk_request_id_of(device_risk_request_id)
+        if request_id is not None:
+            payload['deviceRiskRequestId'] = request_id
+        if isinstance(parent_correlation_id, str) and parent_correlation_id:
+            payload['parentCorrelationId'] = parent_correlation_id
+        if passkey_capable is True:
+            payload['passkeyCapable'] = True
         if details:
             payload['details'] = details
         if browser_proof:
@@ -145,7 +160,8 @@ class Login:
         return self._http.post('/login/request', payload)
 
     def status(self, request_id: str) -> Dict[str, Any]:
-        """Check the current status of a login request."""
+        """Check the current status of a login request. The answer repeats the
+        request's ``riskLevel`` (absent from older servers)."""
         return self._http.get(f"/login/status/{quote(request_id, safe='')}")
 
     def wait_for_approval(self, request_id: str, timeout_ms: int = 30000, poll_interval_ms: int = 400) -> Dict[str, Any]:
@@ -192,7 +208,7 @@ class Login:
 
             time.sleep(poll_interval_ms / 1000)
 
-    def verify(self, external_username: str, type: str = 'LOGIN', reference_id: Optional[str] = None, client_ip: Optional[str] = None, user_agent: Optional[str] = None, require_biometric: bool = False, require_number_match: bool = False, timeout_ms: int = 30000, details: Optional[LoginDetails] = None, browser_proof: Optional[str] = None, on_challenge: Optional[Callable[[Dict[str, Any]], Any]] = None, context: Optional[Dict[str, Any]] = None, challenge_digits: Optional[int] = None, security_changes: Optional[Dict[str, Any]] = None, destination: Optional[Dict[str, Any]] = None, locale: Optional[str] = None) -> Dict[str, Any]:
+    def verify(self, external_username: str, type: str = 'LOGIN', reference_id: Optional[str] = None, client_ip: Optional[str] = None, user_agent: Optional[str] = None, require_biometric: bool = False, require_number_match: bool = False, timeout_ms: int = 30000, details: Optional[LoginDetails] = None, browser_proof: Optional[str] = None, on_challenge: Optional[Callable[[Dict[str, Any]], Any]] = None, context: Optional[Dict[str, Any]] = None, challenge_digits: Optional[int] = None, security_changes: Optional[Dict[str, Any]] = None, destination: Optional[Dict[str, Any]] = None, locale: Optional[str] = None, device_risk_request_id: Optional[str] = None, parent_correlation_id: Optional[str] = None, passkey_capable: bool = False) -> Dict[str, Any]:
         """Request a login and wait (poll) until the user approves or rejects it.
 
         With number matching (your ``require_number_match``, a workspace policy
@@ -210,8 +226,11 @@ class Login:
         Raises ``TouchquePasskeyRequiredError`` when a passkey must approve it:
         a phishing-resistant policy (``reason='policy'``, no push sent), or the
         user tapped Approve during a call (``reason='step_up'``, Vishing Shield):
-        finish it in the browser with ``@touchque/web``."""
-        request_result = self.request(external_username, type, reference_id, client_ip, user_agent, require_biometric, require_number_match, details, browser_proof, context, challenge_digits, security_changes=security_changes, destination=destination, locale=locale)
+        finish it in the browser with ``@touchque/web``.
+
+        ``device_risk_request_id``, ``parent_correlation_id`` and
+        ``passkey_capable`` go to ``request()`` as they are (see there)."""
+        request_result = self.request(external_username, type, reference_id, client_ip, user_agent, require_biometric, require_number_match, details, browser_proof, context, challenge_digits, security_changes=security_changes, destination=destination, locale=locale, device_risk_request_id=device_risk_request_id, parent_correlation_id=parent_correlation_id, passkey_capable=passkey_capable)
         request_id = request_result['requestId']
         if request_result.get('requiresPasskey'):
             raise TouchquePasskeyRequiredError(request_id)

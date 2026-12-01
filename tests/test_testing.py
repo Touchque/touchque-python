@@ -147,8 +147,14 @@ def test_offline_code_and_calls_it_does_not_answer():
         'X-User': 'jane@acme.com', 'X-Touchque-Token': qr['token'], 'X-Touchque-Code': tq.offline_code})
     assert done.status_code == 200 and done.get_json()['touchque']['confirmedVia'] == 'OFFLINE_CODE'
 
-    tq.action_types.define('EXPORT', name='Export data', critical=True)
+    tq.action_types.define('EXPORT', name='Export data', critical=True, category='Data_Access')
     assert tq.action_types.list()[0]['type'] == 'EXPORT'
+    assert tq.action_types.list()[0]['category'] == 'data_access'
+    assert tq.action_types.define('EXPORT', name='Export data')['category'] == 'data_access'
+    assert tq.action_types.define('EXPORT', name='Export data', category=None)['category'] is None
+    with pytest.raises(TouchqueAPIException) as bad:
+        tq.action_types.define('EXPORT', name='Export data', category='shopping')
+    assert bad.value.status == 400 and bad.value.data['field'] == 'category'
     with pytest.raises(TouchqueAPIException) as err:
         tq.recovery.list(open=True)
     assert err.value.status == 404
@@ -231,6 +237,29 @@ def test_a_client_set_while_the_default_one_is_built_is_kept(no_keys, monkeypatc
     builder.join(5)
     setter.join(5)
     assert get_default_client() is mine
+
+
+def test_answers_carry_the_risk_level_and_each_silent_check_its_own_correlation_id():
+    tq = FakeTouchque()
+    sent = tq.login.request('jane@acme.com')
+    assert sent['riskLevel'] == 'low' and tq.requests[-1]['riskLevel'] == 'low'
+    assert tq.login.status(sent['requestId'])['riskLevel'] == 'low'
+    tq.number_match = True
+    assert tq.login.request('jane@acme.com')['riskLevel'] == 'medium'
+    tq.risk_level = 'high'
+    assert tq.login.request('jane@acme.com')['riskLevel'] == 'high'
+
+    first, second = tq.risk.check('jane@acme.com'), tq.risk.check('jane@acme.com')
+    assert first['correlationId'] != second['correlationId']
+    tq.login.request('jane@acme.com', parent_correlation_id=first['correlationId'], device_risk_request_id='')
+    assert tq.calls[-1]['body']['parentCorrelationId'] == first['correlationId']
+    assert tq.calls[-1]['body']['deviceRiskRequestId'] == ''
+    assert tq.requests[-1]['id'] == '00000000-0000-4000-8000-000000000004'  # checks do not move request ids
+
+    ch = tq.offline.challenge('jane@acme.com')
+    assert (ch['caseCode'], ch['riskLevel']) == ('QRC-2QX', 'high')
+    ok = tq.offline.verify_totp('jane@acme.com', tq.totp_code)
+    assert (ok['approved'], ok['caseCode'], ok['riskLevel']) == (True, 'TTP-2QX', 'high')
 
 
 def test_the_first_time_qr_carries_the_browser_and_validate_shows_where_it_was_asked_for():

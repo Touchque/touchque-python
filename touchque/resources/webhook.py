@@ -214,6 +214,12 @@ class Webhook:
         (``JSON.stringify`` sends one as the escape ``\\ud800``, e.g. in a
         password a customer typed) is U+FFFD, so every string can be encoded.
 
+        A login result carries ``riskLevel``: how risky Touchque's risk engine
+        found the request, in one word (``low``, ``medium``, ``high``,
+        ``critical``, ``unknown`` or ``unavailable``; absent from older
+        servers). ``riskScore`` next to it is a capped sum of the risk flags'
+        weights, not a probability: compare ``riskLevel`` instead.
+
         Args:
             raw_body: The raw request body as text, exactly as received (do
                 not re-serialize it), e.g. Flask's

@@ -274,6 +274,70 @@ def anyio_backend():
     return 'asyncio'
 
 
+# ── risk-fit: the page's Device risk identification and passkeyCapable ────
+
+def _pushes(fake_api):
+    return [c['body'] for c in fake_api.calls() if c['path'] == '/login/request']
+
+
+def _guarded_app(tq, **options):
+    app = fastapi.FastAPI()
+    install_touchque_exception_handler(app)
+
+    @app.post('/transfer')
+    async def transfer(request: Request, touchque=Depends(
+        RequireTouchque('SEND_MONEY', client=tq, user=lambda req: 'jane@acme.com', **options)
+    )):
+        return {'done': True, 'body': await request.json()}
+
+    return app
+
+
+@pytest.mark.anyio
+async def test_device_risk_reads_the_header_only_and_polls_send_nothing(fake_api):
+    fake_api.link('jane@acme.com')
+    tq = Touchque(Config(api_key='tq_test_key', api_secret='test_secret', base_url=fake_api.base_url))
+    transport = httpx.ASGITransport(app=_guarded_app(tq))
+    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+        first = await client.post('/transfer', json={'touchque_request_id': 'dre_body'},
+                                  headers={'x-touchque-device': 'dre_header'})
+        assert first.status_code == 202
+        assert _pushes(fake_api)[0]['deviceRiskRequestId'] == 'dre_header'
+        token = first.json()['token']
+        await client.post('/transfer', json={}, headers={'x-touchque-token': token, 'x-touchque-device': 'dre_header'})
+        assert len(_pushes(fake_api)) == 1
+        await client.post('/transfer', json={'touchque_request_id': 'dre_body'})
+        assert 'deviceRiskRequestId' not in _pushes(fake_api)[1]
+
+        # The route still gets the body it was sent.
+        fake_api.approve(fake_api.requests()[0]['id'])
+        done = await client.post('/transfer', json={'touchque_request_id': 'dre_body'},
+                                 headers={'x-touchque-token': token})
+        assert done.status_code == 200 and done.json()['body'] == {'touchque_request_id': 'dre_body'}
+
+
+@pytest.mark.anyio
+async def test_device_risk_required_false_async_source_and_passkey_capable(fake_api):
+    fake_api.link('jane@acme.com')
+    tq = Touchque(Config(api_key='tq_test_key', api_secret='test_secret', base_url=fake_api.base_url))
+
+    async def own(request: Request):
+        return request.headers.get('x-own-device')
+
+    for options, headers in (
+        ({'device_risk_required': True}, {}),
+        ({'device_risk': False, 'device_risk_required': True}, {'x-touchque-device': 'dre_header'}),
+        ({'device_risk': own, 'passkey_capable': True}, {'x-touchque-device': 'dre_header', 'x-own-device': 'dre_' + 'o' * 80}),
+    ):
+        transport = httpx.ASGITransport(app=_guarded_app(tq, **options))
+        async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+            assert (await client.post('/transfer', json={}, headers=headers)).status_code == 202
+    pushes = _pushes(fake_api)
+    assert pushes[0]['deviceRiskRequestId'] == ''
+    assert 'deviceRiskRequestId' not in pushes[1]
+    assert pushes[2]['deviceRiskRequestId'] == 'dre_' + 'o' * 60 and pushes[2]['passkeyCapable'] is True
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize('proxy,peer,headers,ip', ASGI_ADDRESSES)
 async def test_a_first_time_qr_gets_the_address_and_user_agent_the_push_gets(proxy, peer, headers, ip):

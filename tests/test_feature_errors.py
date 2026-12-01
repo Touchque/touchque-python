@@ -34,3 +34,28 @@ def test_other_refusals_stay_plain_api_exceptions(tq, fake_api):
     with pytest.raises(TouchqueAPIException) as e:
         tq.login.request('jane@acme.com', type='LOGIN')
     assert not isinstance(e.value, TouchqueFeatureException)
+
+
+def test_risk_unavailable_is_a_retryable_typed_exception_and_the_other_refusals_stay_plain():
+    from touchque import TouchqueErrorCodes, TouchqueRiskUnavailableException
+    from touchque.exceptions import api_exception
+
+    err = api_exception('unavailable', status=503, code='risk_unavailable', retry_after=45,
+                        data={'code': 'risk_unavailable', 'error': 'risk_unavailable', 'retryAfter': 45, 'caseCode': 'REF-USE'},
+                        case_code='REF-USE')
+    assert isinstance(err, TouchqueRiskUnavailableException) and isinstance(err, TouchqueAPIException)
+    assert (err.status, err.code, err.retry_after, err.retryable, err.case_code) == (503, 'risk_unavailable', 45, True, 'REF-USE')
+    assert api_exception('x', status=503, data={'code': 'risk_unavailable'}).retry_after == 30
+    assert api_exception('x', status=503, retry_after=-1, data={'error': 'risk_unavailable'}).retry_after == 30
+    assert not isinstance(api_exception('x', status=503, data={'error': 'unavailable'}), TouchqueRiskUnavailableException)
+    assert TouchqueAPIException('x', status=500).retryable is False
+
+    codes = {k: v for k, v in vars(TouchqueErrorCodes).items() if not k.startswith('_')}
+    assert codes == {'RISK_UNAVAILABLE': 'risk_unavailable', 'PHONE_NOT_ATTESTED': 'phone_not_attested',
+                     'PASSKEY_REQUIRED': 'passkey_required', 'BLOCKED': 'blocked',
+                     'REQUESTED_BY_NOT_ALLOWED': 'requested_by_not_allowed'}
+    for status, data in ((403, {'code': 'phone_not_attested'}), (403, {'code': 'passkey_required', 'reason': 'action'}),
+                         (403, {'code': 'blocked', 'reason': 'action'}), (400, {'code': 'requested_by_not_allowed'})):
+        refused = api_exception('refused', status=status, code=data['code'], reason=data.get('reason'), data=data)
+        assert type(refused) is TouchqueAPIException
+        assert (refused.code, refused.reason) == (data['code'], data.get('reason'))

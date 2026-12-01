@@ -65,3 +65,21 @@ def test_missing_arguments_fail_before_any_request(api):
         with pytest.raises(TouchqueConfigException):
             call()
     assert api.calls() == []
+
+
+def test_start_sends_the_reset_pages_evidence_and_refuses_like_a_sign_in(api):
+    from touchque import TouchqueRiskUnavailableException
+    tq = client_for(api)
+    r = tq.recovery.start('ada@acme.com', fallback_vouchers=['bo@acme.com', 'cy@acme.com'], device_risk_request_id='',
+                          client_signals='cs1', context={'ticket': 'T-1'})
+    assert api.last_body('/recovery/start') == {'externalUsername': 'ada@acme.com', 'fallbackVouchers': ['bo@acme.com', 'cy@acme.com'],
+                                                'clientSignals': 'cs1', 'deviceRiskRequestId': '', 'context': {'ticket': 'T-1'}}
+    assert (r['caseCode'], r['riskLevel'], r['status']) == ('RCV-2QX', 'low', 'AWAITING_DEVICE')
+    api.opts(riskUnavailable=True)
+    with pytest.raises(TouchqueRiskUnavailableException) as e:
+        tq.recovery.start('bo@acme.com')
+    assert (e.value.status, e.value.retry_after, e.value.retryable) == (503, 30, True)
+    api.opts(riskUnavailable=None, actionDeny=True)
+    with pytest.raises(TouchqueAPIException) as e:
+        tq.recovery.start('bo@acme.com')
+    assert (e.value.status, e.value.code, e.value.reason) == (403, 'blocked', 'action')

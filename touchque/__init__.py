@@ -9,6 +9,8 @@ from .exceptions import (
     TouchqueFeatureNotInPlanException,
     TouchqueFeatureReadOnlyException,
     TouchqueFeatureOffException,
+    TouchqueRiskUnavailableException,
+    TouchqueErrorCodes,
     TouchqueNetworkException,
     TouchqueTimeoutException,
     TouchqueRejectedException,
@@ -29,7 +31,7 @@ from .safe_guard import (
 )
 from .guard import (
     run_guard, is_status_poll, guard_input_from_headers, guard_response, guard_response_body, guard_response_headers,
-    silent_input_from_headers, BeforeStart, ErrorBody, BROWSER_HEADER,
+    silent_input_from_headers, BeforeStart, ErrorBody, BROWSER_HEADER, DEVICE_HEADER, DEVICE_RISK_FIELD, DeviceRiskSource,
 )
 from .resources.risk import parse_risk_check
 from .resources.auth import SetupContext, SetupDevice, SetupLocation, parse_setup_context
@@ -38,7 +40,7 @@ from .resources.recovery import is_recovery_open
 from .resources.mobile import is_mobile_push_expired, mobile_push_from_webhook
 from .resources.assist import is_assist_check_passed
 from .resources.qr_pairings import QR_PAIRING_REFUSAL_REASONS, qr_pairing_uri
-from .resources.action_types import SECOND_THOUGHT_QUESTIONS
+from .resources.action_types import ACTION_TYPE_CATEGORIES, SECOND_THOUGHT_QUESTIONS, ActionType
 from .relay import RelayHandler, RelayResponse, RELAY_ROUTES
 from .rate_limiter import FixedWindowLimiter
 from .agent import TouchqueAgent, generate_agent_key, jwk_thumbprint
@@ -71,6 +73,8 @@ __all__ = [
     'TouchqueFeatureNotInPlanException',
     'TouchqueFeatureReadOnlyException',
     'TouchqueFeatureOffException',
+    'TouchqueRiskUnavailableException',
+    'TouchqueErrorCodes',
     'TouchqueNetworkException',
     'TouchqueTimeoutException',
     'TouchqueRejectedException',
@@ -104,6 +108,9 @@ __all__ = [
     'ErrorBody',
     'silent_input_from_headers',
     'BROWSER_HEADER',
+    'DEVICE_HEADER',
+    'DEVICE_RISK_FIELD',
+    'DeviceRiskSource',
     'parse_risk_check',
     'SetupContext',
     'SetupLocation',
@@ -117,6 +124,8 @@ __all__ = [
     'QR_PAIRING_REFUSAL_REASONS',
     'qr_pairing_uri',
     'SECOND_THOUGHT_QUESTIONS',
+    'ACTION_TYPE_CATEGORIES',
+    'ActionType',
     'RelayHandler',
     'RelayResponse',
     'RELAY_ROUTES',

@@ -200,6 +200,18 @@ def test_error_body_keeps_status_and_retry_after(fake_api):
                               'touchque': {'state': 'frozen', 'retryAfter': 900, 'caseCode': 'REF-USE'}}
 
 
+def test_risk_unavailable_is_503_unavailable_with_retry_after_and_case_code(fake_api, caplog):
+    fake_api.link('jane@acme.com')
+    fake_api.opts(riskUnavailable=True)
+    tq = Touchque(Config(api_key='tq_test_key', api_secret='test_secret', base_url=fake_api.base_url))
+    with caplog.at_level(logging.ERROR, logger='touchque'):
+        res = make_app(tq).test_client().post('/transfer', json={'amount': 5}, headers={'X-User': 'jane@acme.com'})
+    assert res.status_code == 503
+    assert res.headers['Retry-After'] == '30' and res.headers['X-Touchque-Reason'] == 'unavailable'
+    assert res.get_json()['touchque'] == {'state': 'blocked', 'reason': 'unavailable', 'retryAfter': 30, 'caseCode': 'REF-USE'}
+    assert not caplog.records
+
+
 # ── round 2: refusal headers, what counts as an object ──────────────────
 
 UNAUTHENTICATED_STEP = {'state': 'blocked', 'reason': 'unauthenticated'}
@@ -307,6 +319,80 @@ def test_dates_decimals_and_uuids_are_encoded_like_the_app_does():
         finally:
             adapter.run_guard = original
         assert res.status_code == 403 and res.get_json() == want, name
+
+
+# ── risk-fit: the page's Device risk identification and passkeyCapable ────
+
+def _pushes(fake_api):
+    return [c['body'] for c in fake_api.calls() if c['path'] == '/login/request']
+
+
+def _guarded(tq, **options):
+    app = flask.Flask(__name__)
+
+    @app.post('/transfer')
+    @require_touchque('SEND_MONEY', client=tq, user=lambda: 'jane@acme.com', **options)
+    def transfer():
+        return flask.jsonify(done=True, form=flask.request.form.get('amount'))
+
+    return app.test_client()
+
+
+def test_device_risk_form_field_wins_over_the_header_and_polls_send_nothing(fake_api):
+    fake_api.link('jane@acme.com')
+    tq = Touchque(Config(api_key='tq_test_key', api_secret='test_secret', base_url=fake_api.base_url))
+    client = _guarded(tq)
+    first = client.post('/transfer', data={'amount': '5', 'touchque_request_id': 'dre_form'},
+                        headers={'X-Touchque-Device': 'dre_header'})
+    assert first.status_code == 202
+    assert _pushes(fake_api)[0]['deviceRiskRequestId'] == 'dre_form'
+    assert 'passkeyCapable' not in _pushes(fake_api)[0]
+    token = first.get_json()['token']
+    client.post('/transfer', data={'amount': '5', 'touchque_request_id': 'dre_form'}, headers={'X-Touchque-Token': token})
+    assert len(_pushes(fake_api)) == 1
+
+    client.post('/transfer', json={'touchque_request_id': 'dre_json'}, headers={'X-Touchque-Device': 'dre_header'})
+    client.post('/transfer', json={}, headers={'X-Touchque-Device': 'dre_header'})
+    client.post('/transfer', data={'touchque_request_id': 'dre_' + 'x' * 80})
+    client.post('/transfer', json={})
+    pushes = _pushes(fake_api)
+    assert pushes[1]['deviceRiskRequestId'] == 'dre_json'
+    assert pushes[2]['deviceRiskRequestId'] == 'dre_header'
+    assert pushes[3]['deviceRiskRequestId'] == 'dre_' + 'x' * 60
+    assert 'deviceRiskRequestId' not in pushes[4]
+
+    # The view still reads the form it was sent.
+    fake_api.approve(fake_api.requests()[0]['id'])
+    done = client.post('/transfer', data={'amount': '5', 'touchque_request_id': 'dre_form'},
+                       headers={'X-Touchque-Token': token})
+    assert done.status_code == 200 and done.get_json()['form'] == '5'
+
+
+def test_device_risk_required_false_own_source_and_passkey_capable(fake_api):
+    fake_api.link('jane@acme.com')
+    tq = Touchque(Config(api_key='tq_test_key', api_secret='test_secret', base_url=fake_api.base_url))
+    _guarded(tq, device_risk_required=True).post('/transfer', json={})
+    _guarded(tq, device_risk=False, device_risk_required=True).post(
+        '/transfer', json={'touchque_request_id': 'dre_json'}, headers={'X-Touchque-Device': 'dre_header'})
+    _guarded(tq, device_risk=lambda req: req.headers.get('X-Own-Device'), passkey_capable=True).post(
+        '/transfer', json={'touchque_request_id': 'dre_json'}, headers={'X-Own-Device': 'dre_own'})
+    pushes = _pushes(fake_api)
+    assert pushes[0]['deviceRiskRequestId'] == ''
+    assert 'deviceRiskRequestId' not in pushes[1]
+    assert pushes[2]['deviceRiskRequestId'] == 'dre_own' and pushes[2]['passkeyCapable'] is True
+
+
+def test_device_risk_reaches_the_silent_check_and_the_push_names_it_as_its_parent(fake_api):
+    from .silent_vectors import PROOF
+    fake_api.link('jane@acme.com')
+    tq = Touchque(Config(api_key='tq_test_key', api_secret='test_secret', base_url=fake_api.base_url))
+    res = _guarded(tq, silent_sign_in=True).post('/transfer', data={'touchque_request_id': 'dre_form'},
+                                                 headers={'X-Touchque-Browser': PROOF})
+    assert res.status_code == 202
+    assert fake_api.last_check()['deviceRiskRequestId'] == 'dre_form'
+    push = _pushes(fake_api)[0]
+    assert push['deviceRiskRequestId'] == 'dre_form'
+    assert push['parentCorrelationId'] and fake_api.requests()[0]['parentCorrelationId'] == push['parentCorrelationId']
 
 
 # ── 2FA setup context: a first-time QR gets the address and User-Agent the push gets ──

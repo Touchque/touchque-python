@@ -35,7 +35,10 @@ from typing import Any, Callable, Dict, Optional, Tuple
 from flask import Blueprint, abort, current_app, g, json, jsonify, request
 
 from ..client import Touchque
-from ..guard import ErrorBody, SilentSignIn, guard_input_from_headers, run_guard, silent_input_from_headers
+from ..guard import (
+    DeviceRiskSource, ErrorBody, SilentSignIn, device_risk_field, device_risk_input, guard_input_from_headers, run_guard,
+    silent_input_from_headers,
+)
 from ..guard import guard_response as _guard_response
 from ..relay import RELAY_ROUTES, RelayHandler
 from ..steps import LoginDetails
@@ -72,6 +75,9 @@ def require_touchque(
     silent_sign_in: SilentSignIn = False,
     context: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
     error_body: Optional[ErrorBody] = None,
+    device_risk: DeviceRiskSource = None,
+    device_risk_required: bool = False,
+    passkey_capable: bool = False,
 ) -> Callable:
     """
     ``client``: default ``get_default_client()``, built from ``TQ_API_KEY`` /
@@ -97,6 +103,21 @@ def require_touchque(
     ``context``: for your Touchque Actions only (``event.context``), e.g.
     ``context=lambda: {'roles': g.user.roles}``. Never shown on the phone.
 
+    ``device_risk``: the page's Device risk identification. Default: the
+    ``touchque_request_id`` field of ``request.form`` (the tag fills it in
+    forms), then of a JSON body, then the ``X-Touchque-Device`` header
+    (``@touchque/web`` sends it), forwarded as it came on a new attempt (the
+    push and the silent check). ``False`` forwards nothing; a callable
+    (given ``flask.request``) is your own source.
+    ``device_risk_required=True``: this route's pages always carry the Device
+    risk tag, so a request without the identification is sent as ``''``
+    (``device_identification_missing``, measured only).
+
+    ``passkey_capable=True``: your page runs the passkey step (``@touchque/web``
+    with the relay Blueprint mounted): when Touchque's risk check asks for a
+    phishing-resistant approval and the user has a passkey, the step is the
+    passkey instead of a push. Default ``False``.
+
     ``error_body``: your app's own error shape for the refusals (401, 403,
     408, 423, 429, 500, 503), e.g.
     ``error_body=lambda r: {'message': r['message'], 'code': r['code']}``.
@@ -115,13 +136,20 @@ def require_touchque(
         @functools.wraps(view)
         def wrapped(*args: Any, **kwargs: Any) -> Any:
             uid = user_of()
+            headers_in = guard_input_from_headers(lambda name: request.headers.get(name))
+            headers_in['device_risk'] = device_risk_input(
+                request, device_risk, device_risk_required,
+                lambda: [device_risk_field(request.form), device_risk_field(request.get_json(silent=True)),
+                         headers_in['device_risk']],
+            )
             result = run_guard(
                 tq, uid, action,
                 details=details() if details else None,
                 reference_id=reference_id() if reference_id else None,
                 context=context() if context else None,
                 ip=request.remote_addr, user_agent=request.headers.get('User-Agent'),
-                **guard_input_from_headers(lambda name: request.headers.get(name)),
+                passkey_capable=passkey_capable is True,
+                **headers_in,
                 **silent_input_from_headers(silent_sign_in, lambda name: request.headers.get(name)),
             )
             if 'approved' in result:

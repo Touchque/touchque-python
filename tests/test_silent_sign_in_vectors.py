@@ -13,6 +13,8 @@ def test_risk_check_vector(case):
     assert res['prompt'] is case['expected']['prompt']
     assert [r['code'] for r in res['reasons']] == case['expected']['reasonCodes']
     assert res['assurance'] == case['expected']['assurance']
+    # None: no correlationId in the result (absent, or not of the accepted shape).
+    assert res.get('correlationId') == case['expected']['correlationId']
 
 
 @pytest.mark.parametrize('raw', [None, 'false', False, 0, [], {'prompt': 0}, {'prompt': None}, {'prompt': 'no'}])

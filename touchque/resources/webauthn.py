@@ -1,6 +1,7 @@
 from typing import Dict, Any, Optional
 from urllib.parse import quote
 from ..http_client import HttpClient
+from .risk_evidence import risk_evidence_body
 
 
 class WebAuthn:
@@ -91,14 +92,38 @@ class WebAuthn:
         body = {'externalUsername': external_username} if external_username else {}
         return self._http.post('/webauthn/authenticate/primary/options', body)
 
-    def primary_verify(self, attempt_id: str, response: Dict[str, Any]) -> Dict[str, Any]:
+    def primary_verify(self, attempt_id: str, response: Dict[str, Any], client_ip: Optional[str] = None,
+                       user_agent: Optional[str] = None, device_risk_request_id: Optional[str] = None,
+                       device_risk: Optional[str] = None, client_signals: Optional[str] = None,
+                       security_changes: Optional[Dict[str, Any]] = None,
+                       context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Step 2 of a passwordless-primary login.
 
         On ``success=True`` the returned ``requestId`` is a CONFIRMED
         LoginRequest. On ``success=False`` with ``requiresStepUp=True``, start
-        the normal ``login.request()`` / number-match flow instead.
+        the normal ``login.request()`` / number-match flow instead, with the
+        answer's ``correlationId`` as its ``parent_correlation_id``.
+
+        Pass the end user's ``client_ip`` and ``user_agent``, and what the page
+        sent (``device_risk_request_id``, ``client_signals`` ...), as you would to
+        ``login.request``. Both answers carry ``externalUsername``, ``riskLevel``
+        (how risky the risk engine found the sign-in), ``caseCode`` and, for a
+        step-up, ``reasons``; ``riskScore`` is a capped sum of the risk flags'
+        weights, not a probability: compare ``riskLevel``. A 503
+        ``risk_unavailable`` raises ``TouchqueRiskUnavailableException``::
+
+            r = tq.webauthn.primary_verify(attempt_id, response, client_ip=ip, user_agent=ua)
+            if r.get('requiresStepUp'):
+                tq.login.request(r['externalUsername'], type='LOGIN',
+                                 parent_correlation_id=r.get('correlationId'))
         """
-        return self._http.post('/webauthn/authenticate/primary/verify', {'attemptId': attempt_id, 'response': response})
+        body: Dict[str, Any] = {'attemptId': attempt_id, 'response': response}
+        if client_ip:
+            body['clientIp'] = client_ip
+        if user_agent:
+            body['userAgent'] = user_agent
+        body.update(risk_evidence_body(device_risk_request_id, device_risk, client_signals, security_changes, context))
+        return self._http.post('/webauthn/authenticate/primary/verify', body)
 
     # ── credential management ──────────────────────────────────────────────
     def list_credentials(self, external_username: str) -> Dict[str, Any]:

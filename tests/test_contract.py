@@ -522,3 +522,100 @@ def test_guard_response_is_status_headers_and_body(fake_api):
     approved = run_guard(tq, 'jane@acme.com', 'LOGIN', token=first['body']['token'])
     with pytest.raises(ValueError):
         guard_response(approved)
+
+
+# ── The risk-fit contract (same scenarios as the Node SDK's riskFit.contract tests) ──
+
+RF_USER = 'jane@acme.com'
+LONG_ID = 'dre_' + 'z' * 90
+
+
+def test_the_pages_identification_goes_whenever_it_is_a_string_empty_as_it_is_a_long_one_cut(fake_api):
+    fake_api.link(RF_USER)
+    tq = client_for(fake_api)
+    sent = tq.login.request(RF_USER, device_risk_request_id='')
+    assert fake_api.last_body('/login/request') == {'externalUsername': RF_USER, 'type': 'LOGIN', 'deviceRiskRequestId': ''}
+    assert sent['riskLevel'] == 'low'
+    assert fake_api.requests()[-1]['deviceRiskRequestId'] == ''
+    tq.login.request(RF_USER, device_risk_request_id=LONG_ID)
+    assert fake_api.requests()[-1]['deviceRiskRequestId'] == LONG_ID[:64]
+
+
+def test_the_silent_checks_correlation_id_links_the_push_that_follows_and_a_made_up_one_is_ignored(fake_api):
+    fake_api.link(RF_USER)
+    tq = client_for(fake_api)
+    risk = tq.risk.check(RF_USER, browser_proof='p')
+    assert risk['prompt'] is True and len(risk['correlationId']) >= 8
+    tq.login.request(RF_USER, parent_correlation_id=risk['correlationId'], passkey_capable=True)
+    assert fake_api.last_body('/login/request') == {'externalUsername': RF_USER, 'type': 'LOGIN',
+                                                    'parentCorrelationId': risk['correlationId'], 'passkeyCapable': True}
+    last = fake_api.requests()[-1]
+    assert (last['parentCorrelationId'], last['passkeyCapable']) == (risk['correlationId'], True)
+    tq.login.request(RF_USER, parent_correlation_id='not-one-of-mine-0001')
+    last = fake_api.requests()[-1]
+    assert (last['parentCorrelationId'], last['passkeyCapable']) == (None, False)
+    # Another user's check does not link this user's push.
+    fake_api.link('bob@acme.com')
+    bobs = tq.risk.check('bob@acme.com')
+    tq.login.request(RF_USER, parent_correlation_id=bobs['correlationId'])
+    assert fake_api.requests()[-1]['parentCorrelationId'] is None
+
+
+def test_risk_level_is_on_the_answer_and_on_the_status(fake_api):
+    fake_api.link(RF_USER)
+    fake_api.opts(riskLevel='high')
+    tq = client_for(fake_api)
+    sent = tq.login.request(RF_USER)
+    assert sent['riskLevel'] == 'high'
+    assert tq.login.status(sent['requestId'])['riskLevel'] == 'high'
+
+
+def test_no_verdict_refuses_the_push_retryably_and_the_silent_check_asks(fake_api):
+    from touchque import TouchqueAPIException, TouchqueErrorCodes, TouchqueRiskUnavailableException
+    fake_api.link(RF_USER)
+    fake_api.opts(riskUnavailable=True)
+    tq = client_for(fake_api)
+    with pytest.raises(TouchqueRiskUnavailableException) as e:
+        tq.login.request(RF_USER)
+    err = e.value
+    assert isinstance(err, TouchqueAPIException)
+    assert (err.status, err.code, err.retry_after, err.retryable, err.case_code) == (503, TouchqueErrorCodes.RISK_UNAVAILABLE, 30, True, 'REF-USE')
+    risk = tq.risk.check(RF_USER)
+    assert risk['prompt'] is True and [r['code'] for r in risk['reasons']] == ['checks_incomplete'] and risk['correlationId']
+
+
+def test_an_actions_refusal_is_blocked_with_reason_action(fake_api):
+    from touchque import TouchqueAPIException, TouchqueErrorCodes, TouchqueRiskUnavailableException
+    fake_api.link(RF_USER)
+    fake_api.opts(actionDeny=True)
+    tq = client_for(fake_api)
+    with pytest.raises(TouchqueAPIException) as e:
+        tq.login.request(RF_USER)
+    assert not isinstance(e.value, TouchqueRiskUnavailableException) and e.value.retryable is False
+    assert (e.value.status, e.value.code, e.value.reason, e.value.case_code) == (403, TouchqueErrorCodes.BLOCKED, 'action', 'REF-USE')
+
+
+def test_a_passkey_sign_in_sends_the_evidence_and_a_step_up_names_its_correlation_id_for_the_push(fake_api):
+    fake_api.link(RF_USER)
+    tq = client_for(fake_api)
+    credential_id = fake_api.passkey(RF_USER)
+    first = tq.webauthn.primary_options(RF_USER)
+    signed_in = tq.webauthn.primary_verify(first['attemptId'], {'id': credential_id}, client_ip='203.0.113.7', user_agent='UA',
+                                           device_risk_request_id='dre_x', client_signals='cs1')
+    assert fake_api.last_body('/webauthn/authenticate/primary/verify') == {
+        'attemptId': first['attemptId'], 'response': {'id': credential_id}, 'clientIp': '203.0.113.7', 'userAgent': 'UA',
+        'deviceRiskRequestId': 'dre_x', 'clientSignals': 'cs1'}
+    assert (signed_in['success'], signed_in['externalUsername'], signed_in['riskLevel'], signed_in['caseCode']) == (True, RF_USER, 'low', 'PKY-2QX')
+    assert 'correlationId' not in signed_in
+    assert tq.login.status(signed_in['requestId'])['status'] == 'CONFIRMED'
+
+    fake_api.opts(passkeyStepUp=True)
+    autofill = tq.webauthn.primary_options()
+    step_up = tq.webauthn.primary_verify(autofill['attemptId'], {'id': credential_id})
+    assert (step_up['success'], step_up['requiresStepUp'], step_up['riskLevel']) == (False, True, 'medium')
+    assert [r['code'] for r in step_up['reasons']] == ['number_match_requested']
+    tq.login.request(step_up['externalUsername'], parent_correlation_id=step_up['correlationId'])
+    assert fake_api.requests()[-1]['parentCorrelationId'] == step_up['correlationId']
+    with pytest.raises(Exception) as e:  # an attempt is used once
+        tq.webauthn.primary_verify(autofill['attemptId'], {'id': credential_id})
+    assert e.value.status == 400

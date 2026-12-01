@@ -45,7 +45,8 @@ from .exceptions import (
     TouchqueAPIException, TouchquePasskeyRequiredError, TouchqueRejectedException, TouchqueTimeoutException,
 )
 from .guard import (
-    SilentSignIn, guard_input_from_headers, guard_response_headers, is_status_poll, run_guard, silent_input_from_headers,
+    DEVICE_HEADER, DeviceRiskSource, SilentSignIn, device_risk_field, device_risk_input, guard_input_from_headers,
+    guard_response_headers, is_status_poll, run_guard, silent_input_from_headers,
 )
 from .rate_limiter import FixedWindowLimiter
 
@@ -200,6 +201,17 @@ class RelayHandler:
     must have passed your password step. ``{'max_age_seconds': n}`` sets your
     own limit on how long ago the last phone approval in that browser may be.
 
+    ``device_risk``: the page's Device risk identification, forwarded by POST
+    /login (the push and the silent check) and POST /passkey/authenticate/verify.
+    Default: the JSON body's ``touchque_request_id``, then the
+    ``X-Touchque-Device`` header (``@touchque/web`` sends it). ``False``
+    forwards nothing; a callable (given the request, sync or async on FastAPI)
+    is your own source. The offline routes need none: Touchque links the
+    push's. ``device_risk_required=True``: your sign-in pages always carry the
+    Device risk tag, so a request without the identification is sent as ``''``
+    (``device_identification_missing``, measured only). POST /login also says
+    ``passkeyCapable``: the relay's /passkey/login routes run the passkey step.
+
     ``on_authenticated(request, response, info)``: called right before the
     relay sends its own success response for POST /login (once approved),
     /offline/verify, /offline/totp, /passkey/authenticate/verify and
@@ -222,6 +234,8 @@ class RelayHandler:
         get_details: Optional[Callable[[Any], Any]] = None,
         on_authenticated: Optional[Callable[[Any, Any, Dict[str, Any]], Any]] = None,
         silent_sign_in: SilentSignIn = False,
+        device_risk: DeviceRiskSource = None,
+        device_risk_required: bool = False,
     ):
         global _warned_pre_auth
         if get_user_id is None:
@@ -233,6 +247,8 @@ class RelayHandler:
         self.get_details = get_details
         self.on_authenticated = on_authenticated
         self.silent_sign_in = silent_sign_in
+        self.device_risk = device_risk
+        self.device_risk_required = device_risk_required is True
         if rate_limit is False:
             self.limiter = None  # type: Optional[FixedWindowLimiter]
         else:
@@ -380,6 +396,15 @@ class _Ctx:
     def same_user(self, expected: Any, actual: str) -> bool:
         return bool(expected) and str(expected).lower() == actual.lower()
 
+    def device_risk(self) -> Optional[str]:
+        """The page's Device risk identification: the JSON body's ``touchque_request_id``, then the
+        ``X-Touchque-Device`` header, or the handler's own ``device_risk`` source."""
+        return device_risk_input(
+            self.request, self.h.device_risk, self.h.device_risk_required,
+            lambda: [device_risk_field(self.body), self.get_header(DEVICE_HEADER)],
+            call=self.call,
+        )
+
     # ── routing ─────────────────────────────────────────────────────────
     def dispatch(self) -> Optional[RelayResponse]:
         routes = {
@@ -480,7 +505,9 @@ class _Ctx:
             # get_login_user ties this route to the password step.
             enroll=bool(self.h.get_login_user),
             before_start=before_start,
-            **headers_in,
+            # @touchque/web runs the passkey step through this relay's /passkey/login routes.
+            passkey_capable=True,
+            **dict(headers_in, device_risk=self.device_risk()),
             **silent_input_from_headers(self.h.silent_sign_in, self.get_header)
         )
         if refused:
@@ -570,7 +597,10 @@ class _Ctx:
     def passkey_authenticate_verify(self) -> RelayResponse:
         self.allow('passkey-verify')
         try:
-            r = self.h.client.webauthn.primary_verify(_field(self.body, 'attemptId'), _field(self.body, 'response'))
+            r = self.h.client.webauthn.primary_verify(
+                _field(self.body, 'attemptId'), _field(self.body, 'response'), client_ip=self.ip,
+                user_agent=self.user_agent, device_risk_request_id=self.device_risk(),
+            )
             if r.get('success'):
                 self.authenticated({'externalUsername': r.get('externalUsername'), 'requestId': r.get('requestId'),
                                     'via': 'passkey'})
@@ -629,7 +659,7 @@ class _Ctx:
             else:
                 self.allow('passkey-enroll', user_id)
             result = run_guard(self.h.client, user_id, PASSKEY_ENROLL_ACTION, ip=self.ip, user_agent=self.user_agent,
-                               enroll=False, **headers_in)
+                               enroll=False, **dict(headers_in, device_risk=self.device_risk()))
             approved = result.get('approved')
             if not approved:
                 return _json(result['body'], result['status'], guard_response_headers(result))

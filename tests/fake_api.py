@@ -81,6 +81,25 @@ class FakeApi:
         with urllib.request.urlopen(self.base_url + '/__test/last-check') as resp:
             return json.loads(resp.read())
 
+    def last_body(self, path: str):
+        """The body of the last call to ``path``, as the fake received it (None when there was none)."""
+        bodies = [c['body'] for c in self.calls() if c['path'] == path]
+        return bodies[-1] if bodies else None
+
+    def requests(self):
+        """The approval requests so far, with what the API took from each (riskLevel,
+        deviceRiskRequestId, parentCorrelationId, passkeyCapable)."""
+        import urllib.request
+        with urllib.request.urlopen(self.base_url + '/__test/requests') as resp:
+            return json.loads(resp.read())
+
+    def passkey(self, user: str, credential_id: Optional[str] = None) -> str:
+        """A passkey of ``user`` for passkey sign-in; returns its credential id (``cred-<user>`` by default)."""
+        body = {'user': user}
+        if credential_id:
+            body['credentialId'] = credential_id
+        return self._call('/__test/passkey', body)['credentialId']
+
     def close(self):
         self._proc.terminate()
         self._proc.wait(timeout=5)

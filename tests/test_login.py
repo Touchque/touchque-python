@@ -214,3 +214,47 @@ def test_request_forwards_security_changes_destination_and_locale():
         "destination": {"kind": "iban", "value": "TR33 0006 1005 1978 6457 8413 26", "known": []},
         "locale": "en",
     })
+
+
+def test_request_sends_device_risk_request_id_whenever_it_is_a_string_cut_to_64():
+    http = MagicMock()
+    http.post.return_value = {"requestId": "req_1", "message": "ok", "expiresAt": "t"}
+    login = Login(http)
+
+    login.request("a@b.com", device_risk_request_id="")
+    assert http.post.call_args[0][1] == {"externalUsername": "a@b.com", "type": "LOGIN", "deviceRiskRequestId": ""}
+    login.request("a@b.com", device_risk_request_id="dre_" + "x" * 100)
+    assert http.post.call_args[0][1]["deviceRiskRequestId"] == "dre_" + "x" * 60
+    for value in (None, 42, ["dre_x"]):
+        login.request("a@b.com", device_risk_request_id=value)
+        assert http.post.call_args[0][1] == {"externalUsername": "a@b.com", "type": "LOGIN"}
+
+
+def test_request_sends_parent_correlation_id_and_passkey_capable_only_when_given():
+    http = MagicMock()
+    http.post.return_value = {"requestId": "req_1", "message": "ok", "expiresAt": "t", "riskLevel": "medium"}
+    login = Login(http)
+
+    res = login.request("a@b.com", parent_correlation_id="rc-12345678", passkey_capable=True)
+    assert http.post.call_args[0][1] == {"externalUsername": "a@b.com", "type": "LOGIN",
+                                         "parentCorrelationId": "rc-12345678", "passkeyCapable": True}
+    assert res["riskLevel"] == "medium"
+    login.request("a@b.com", parent_correlation_id="", passkey_capable=False)
+    assert http.post.call_args[0][1] == {"externalUsername": "a@b.com", "type": "LOGIN"}
+    login.request("a@b.com", passkey_capable="yes")  # only True itself
+    assert http.post.call_args[0][1] == {"externalUsername": "a@b.com", "type": "LOGIN"}
+    # requestedBy and riskPolicy are Touchque's own platform's: the SDK has no way to send them.
+    with pytest.raises(TypeError):
+        login.request("a@b.com", requested_by={"kind": "system"})
+
+
+@patch("touchque.resources.login.time.sleep", return_value=None)
+def test_verify_forwards_the_identification_the_parent_and_passkey_capable(_sleep):
+    http = MagicMock()
+    http.post.return_value = {"requestId": "req_1", "message": "ok", "expiresAt": "t"}
+    http.get.return_value = {"status": "CONFIRMED"}
+
+    Login(http).verify("a@b.com", device_risk_request_id="", parent_correlation_id="rc-12345678", passkey_capable=True)
+
+    assert http.post.call_args[0][1] == {"externalUsername": "a@b.com", "type": "LOGIN", "deviceRiskRequestId": "",
+                                         "parentCorrelationId": "rc-12345678", "passkeyCapable": True}

@@ -89,3 +89,21 @@ def test_delete_credential_url_encodes_id():
     r = wa.delete_credential("cred/1 2")
     http.delete.assert_called_once_with("/webauthn/credentials/cred%2F1%202")
     assert r["deleted"] is True
+
+
+def test_primary_verify_sends_the_end_users_address_browser_and_evidence():
+    http, wa = make()
+    http.post.return_value = {"success": False, "requiresStepUp": True, "externalUsername": "a@b.com", "riskScore": 0.5,
+                              "riskLevel": "medium", "correlationId": "6f1c2a40-0b7e-4c55-9a43-9b1f2d3e4c5d",
+                              "caseCode": "PKY-2QX", "reasons": [{"code": "number_match_requested", "text": "t"}]}
+    r = wa.primary_verify("att_1", {"id": "a"}, client_ip="203.0.113.7", user_agent="UA",
+                          device_risk_request_id="dre_" + "d" * 80, client_signals="cs1", context={"plan": "pro"})
+    http.post.assert_called_once_with("/webauthn/authenticate/primary/verify", {
+        "attemptId": "att_1", "response": {"id": "a"}, "clientIp": "203.0.113.7", "userAgent": "UA",
+        "deviceRiskRequestId": "dre_" + "d" * 60, "clientSignals": "cs1", "context": {"plan": "pro"}})
+    assert (r["riskLevel"], r["correlationId"], r["caseCode"]) == ("medium", "6f1c2a40-0b7e-4c55-9a43-9b1f2d3e4c5d", "PKY-2QX")
+
+    http.post.reset_mock()
+    wa.primary_verify("att_2", {"id": "a"}, device_risk_request_id="")
+    http.post.assert_called_once_with("/webauthn/authenticate/primary/verify",
+                                      {"attemptId": "att_2", "response": {"id": "a"}, "deviceRiskRequestId": ""})

@@ -74,7 +74,9 @@ class Touchque:
 
     def start(self, action: str, user: str, details: Optional[LoginDetails] = None,
               reference_id: Optional[str] = None, ip: Optional[str] = None,
-              user_agent: Optional[str] = None, browser_proof: Optional[str] = None) -> Dict[str, Any]:
+              user_agent: Optional[str] = None, browser_proof: Optional[str] = None,
+              device_risk_request_id: Optional[str] = None, parent_correlation_id: Optional[str] = None,
+              passkey_capable: bool = False) -> Dict[str, Any]:
         """Starts an approval and returns immediately — show the step in your
         UI. ``waiting`` + ``number``: show the number, the user picks it on
         the phone. ``enroll``: show ``enroll['qrCodeDataUrl']`` so the user
@@ -82,9 +84,13 @@ class Touchque:
         sent with the push and with each first-time QR request, a reset too
         (the phone shows where the QR was asked for). ``browser_proof``: the browser's
         ``X-Touchque-Browser`` proof, so the approval makes the browser known
-        (silent sign-ins, see ``risk.check``)."""
+        (silent sign-ins, see ``risk.check``). ``device_risk_request_id`` (the
+        page's Device risk identification as it came), ``parent_correlation_id``
+        (the silent check this push follows) and ``passkey_capable``: as
+        ``login.request`` takes them."""
         return _start(self, action, user, details=details, reference_id=reference_id, ip=ip, user_agent=user_agent,
-                      browser_proof=browser_proof)
+                      browser_proof=browser_proof, device_risk_request_id=device_risk_request_id,
+                      parent_correlation_id=parent_correlation_id, passkey_capable=passkey_capable)
 
     def check(self, request_id: str) -> Dict[str, Any]:
         """Where a started approval is now: waiting, approved, rejected, expired…"""

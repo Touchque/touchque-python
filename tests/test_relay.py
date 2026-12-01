@@ -717,3 +717,87 @@ def test_a_relay_without_a_client_follows_the_default_client(monkeypatch):
     with FakeTouchque() as second:
         assert call(h, 'POST', '/login', body={'externalUsername': 'jane@acme.com'}).status == 202
     assert len(first.requests) == 1 and len(second.requests) == 1
+
+
+# ── risk-fit: the page's Device risk identification, the silent-check link, passkeyCapable ──
+
+def _pushes(fake_api):
+    return [c['body'] for c in fake_api.calls() if c['path'] == '/login/request']
+
+
+def test_login_forwards_the_json_field_over_the_header_says_passkey_capable_and_polls_send_nothing(fake_api):
+    fake_api.link('user@example.com')
+    h = make(real_tq(fake_api), rate_limit=False, get_login_user=lambda req: 'user@example.com')
+    first = call(h, 'POST', '/login', body={'touchque_request_id': 'dre_body'},
+                 headers={'X-Touchque-Device': 'dre_header'})
+    assert first.status == 202
+    assert _pushes(fake_api)[0]['deviceRiskRequestId'] == 'dre_body'
+    assert _pushes(fake_api)[0]['passkeyCapable'] is True
+    poll = call(h, 'POST', '/login', body={'touchque_request_id': 'dre_body'},
+                headers={'X-Touchque-Token': first.body['token']})
+    assert poll.status == 202
+    assert len(_pushes(fake_api)) == 1
+    call(h, 'POST', '/login', body={}, headers={'X-Touchque-Device': 'dre_header'})
+    call(h, 'POST', '/login', body={})
+    assert _pushes(fake_api)[1]['deviceRiskRequestId'] == 'dre_header'
+    assert 'deviceRiskRequestId' not in _pushes(fake_api)[2]
+
+
+def test_login_device_risk_required_false_own_source_and_the_64_cut(fake_api):
+    fake_api.link('user@example.com')
+    body = {'externalUsername': 'user@example.com'}
+    call(make(real_tq(fake_api), rate_limit=False, device_risk_required=True), 'POST', '/login', body=body)
+    call(make(real_tq(fake_api), rate_limit=False, device_risk=False, device_risk_required=True), 'POST', '/login',
+         body=dict(body, touchque_request_id='dre_body'))
+    call(make(real_tq(fake_api), rate_limit=False), 'POST', '/login',
+         body=dict(body, touchque_request_id='dre_' + 'z' * 90))
+    seen = []
+    call(make(real_tq(fake_api), rate_limit=False, device_risk=lambda req: seen.append(req) or 'dre_own'),
+         'POST', '/login', body=dict(body, touchque_request_id='dre_body'), request='native')
+    pushes = _pushes(fake_api)
+    assert pushes[0]['deviceRiskRequestId'] == ''
+    assert 'deviceRiskRequestId' not in pushes[1]
+    assert pushes[2]['deviceRiskRequestId'] == 'dre_' + 'z' * 60
+    assert fake_api.requests()[2]['deviceRiskRequestId'] == 'dre_' + 'z' * 60
+    assert pushes[3]['deviceRiskRequestId'] == 'dre_own' and seen == ['native']
+
+
+def test_login_silent_check_carries_it_and_the_push_names_the_check_as_its_parent(fake_api):
+    from .silent_vectors import PROOF
+    fake_api.link('user@example.com')
+    h = make(real_tq(fake_api), rate_limit=False, silent_sign_in=True)
+    first = call(h, 'POST', '/login', body={'externalUsername': 'user@example.com', 'touchque_request_id': 'dre_body'},
+                 headers={'X-Touchque-Browser': PROOF})
+    assert first.status == 202
+    assert fake_api.last_check()['deviceRiskRequestId'] == 'dre_body'
+    push = _pushes(fake_api)[0]
+    assert push['deviceRiskRequestId'] == 'dre_body'
+    assert isinstance(push.get('parentCorrelationId'), str) and push['parentCorrelationId']
+    # The API took it: a check parked for the same user.
+    assert fake_api.requests()[0]['parentCorrelationId'] == push['parentCorrelationId']
+
+
+def test_passkey_sign_in_forwards_it_with_address_and_browser_and_the_offline_qr_forwards_nothing(fake_api):
+    fake_api.link('user@example.com')
+    credential = fake_api.passkey('user@example.com')
+    h = make(real_tq(fake_api), rate_limit=False, get_login_user=lambda req: 'user@example.com')
+    attempt = call(h, 'POST', '/passkey/authenticate/options', body={}).body['attemptId']
+    res = call(h, 'POST', '/passkey/authenticate/verify',
+               body={'attemptId': attempt, 'response': {'id': credential}, 'touchque_request_id': 'dre_body'},
+               ip='203.0.113.9', user_agent='UA/1')
+    assert res.status == 200
+    verify = fake_api.last_body('/webauthn/authenticate/primary/verify')
+    assert verify['deviceRiskRequestId'] == 'dre_body'
+    assert verify['clientIp'] == '203.0.113.9' and verify['userAgent'] == 'UA/1'
+    call(h, 'POST', '/offline/challenge', body={'touchque_request_id': 'dre_body'})
+    assert 'deviceRiskRequestId' not in fake_api.last_body('/offline/challenge')
+
+
+def test_client_start_passes_the_risk_fit_fields_on(fake_api):
+    fake_api.link('user@example.com')
+    real_tq(fake_api).start('LOGIN', 'user@example.com', device_risk_request_id='', passkey_capable=True,
+                            parent_correlation_id='chk_not_parked_123')
+    push = _pushes(fake_api)[0]
+    assert push['deviceRiskRequestId'] == '' and push['passkeyCapable'] is True
+    assert push['parentCorrelationId'] == 'chk_not_parked_123'
+    assert fake_api.requests()[0]['parentCorrelationId'] is None  # not one of the user's checks: ignored

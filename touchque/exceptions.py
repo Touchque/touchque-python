@@ -1,3 +1,4 @@
+import math
 from typing import Optional, Dict, Any
 
 
@@ -9,6 +10,9 @@ class TouchqueException(Exception):
 
 class TouchqueAPIException(TouchqueException):
     """Raised when the API returns an error response (status >= 400)."""
+
+    #: Whether the same call can succeed when tried again later (``TouchqueRiskUnavailableException``).
+    retryable = False
 
     def __init__(
         self,
@@ -24,13 +28,14 @@ class TouchqueAPIException(TouchqueException):
         super().__init__(message, data=data)
         #: HTTP status code (e.g. 404, 429, 423).
         self.status = status
-        #: Machine-readable error code (e.g. "device_not_linked", "unknown_action").
+        #: Machine-readable error code (e.g. "device_not_linked", "unknown_action"); see ``TouchqueErrorCodes``.
         self.code = code
-        #: Offline sign: why a code was not approved.
+        #: Offline sign: why a code was not approved. With ``code`` ``passkey_required`` or
+        #: ``blocked``: what lies behind it (``'action'``: one of your Touchque Actions, ``'risk'``...).
         self.reason = reason
         #: Offline sign: wrong codes left before the challenge locks.
         self.attempts_left = attempts_left
-        #: Seconds to wait before retrying (429 / 423).
+        #: Seconds to wait before retrying (429 / 423, 503 ``risk_unavailable``).
         self.retry_after = retry_after
         #: "Why?" case code of a refusal (``K7P-2QX``): show it to the user
         #: ("Tell your support team: K7P-2QX"); your team opens the decision by it
@@ -87,9 +92,50 @@ _FEATURE_ERRORS = {
 }
 
 
+class TouchqueErrorCodes:
+    """``code`` values of refusals a risk-aware integration branches on
+    (``TouchqueAPIException.code``, and the ``reason`` of an offline code that
+    was not approved). Others exist: treat a code you do not know as a
+    refusal. New codes are added in minor versions."""
+    #: 503: Touchque's risk check could not answer and your workspace's setting for that
+    #: (``riskCheckUnavailable``) refuses this sign-in. Retryable: ``TouchqueRiskUnavailableException``.
+    RISK_UNAVAILABLE = 'risk_unavailable'
+    #: 403: your workspace accepts only a phone that proved it runs the genuine app (attestation) here.
+    PHONE_NOT_ATTESTED = 'phone_not_attested'
+    #: 403: only a passkey may approve this; ``reason`` ``'action'`` (one of your Touchque Actions) or ``'risk'`` (the risk check).
+    PASSKEY_REQUIRED = 'passkey_required'
+    #: 403: refused; ``reason`` says by what: ``'action'`` (one of your Touchque Actions), ``'risk'``, ``'geo_policy'``, ``'access_policy'``, ``'provisional'``...
+    BLOCKED = 'blocked'
+    #: 400: ``requestedBy`` is for Touchque's own platform only; the SDKs never send it.
+    REQUESTED_BY_NOT_ALLOWED = 'requested_by_not_allowed'
+
+
+class TouchqueRiskUnavailableException(TouchqueAPIException):
+    """Touchque's risk check could not answer and your workspace's "When the
+    risk check cannot answer" setting (``riskCheckUnavailable``: refuse, or
+    refuse for critical actions) refuses this sign-in (HTTP 503
+    ``risk_unavailable``). Nothing was sent to the phone. Retryable: try again
+    after ``retry_after`` seconds (the API's, else 30); show ``case_code`` if
+    it keeps happening. A subclass of TouchqueAPIException, so existing
+    ``except`` blocks still catch it."""
+
+    #: Always True: the same call can succeed once the risk check answers again.
+    retryable = True
+
+    def __init__(self, message: str, **kwargs: Any):
+        super().__init__(message, **kwargs)
+        wait = self.retry_after
+        if not (isinstance(wait, (int, float)) and not isinstance(wait, bool) and math.isfinite(wait) and wait > 0):
+            self.retry_after = 30
+
+
 def api_exception(message: str, **kwargs: Any) -> TouchqueAPIException:
-    """The exception for an error answer: a feature exception for the three feature codes, else TouchqueAPIException."""
+    """The exception for an error answer: TouchqueRiskUnavailableException for
+    ``risk_unavailable``, a feature exception for the three feature codes, else
+    TouchqueAPIException."""
     data = kwargs.get('data') or {}
+    if isinstance(data, dict) and TouchqueErrorCodes.RISK_UNAVAILABLE in (data.get('code'), data.get('error')):
+        return TouchqueRiskUnavailableException(message, **kwargs)
     cls = _FEATURE_ERRORS.get(data.get('error')) if isinstance(data, dict) else None
     return (cls or TouchqueAPIException)(message, **kwargs)
 

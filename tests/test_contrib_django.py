@@ -169,6 +169,70 @@ def test_the_core_helper_encodes_with_the_json_module_unless_given_encode():
         'state': 'rejected', 'requestId': 'r1'}}
 
 
+# ── risk-fit: the page's Device risk identification and passkeyCapable ────
+
+def _pushes(fake_api):
+    return [c['body'] for c in fake_api.calls() if c['path'] == '/login/request']
+
+
+def _guarded(tq, **options):
+    from django.http import JsonResponse
+
+    @require_touchque('SEND_MONEY', client=tq, user=lambda req: 'jane@acme.com', **options)
+    def transfer(request):
+        return JsonResponse({'done': True, 'amount': request.POST.get('amount')})
+    return transfer
+
+
+def test_device_risk_post_field_wins_over_the_header_and_polls_send_nothing(fake_api):
+    fake_api.link('jane@acme.com')
+    tq = Touchque(Config(api_key='tq_test_key', api_secret='test_secret', base_url=fake_api.base_url))
+    view, rf = _guarded(tq), RequestFactory()
+    form = {'amount': '5', 'touchque_request_id': 'dre_form'}
+    first = view(rf.post('/transfer', data=form, HTTP_X_TOUCHQUE_DEVICE='dre_header'))
+    assert first.status_code == 202
+    assert _pushes(fake_api)[0]['deviceRiskRequestId'] == 'dre_form'
+    token = json.loads(first.content)['token']
+    view(rf.post('/transfer', data=form, HTTP_X_TOUCHQUE_TOKEN=token))
+    assert len(_pushes(fake_api)) == 1
+
+    view(rf.post('/transfer', data=b'{"touchque_request_id": "dre_json"}', content_type='application/json',
+                 HTTP_X_TOUCHQUE_DEVICE='dre_header'))
+    view(rf.post('/transfer', data=b'{}', content_type='application/json', HTTP_X_TOUCHQUE_DEVICE='dre_header'))
+    view(rf.post('/transfer', data={'touchque_request_id': 'dre_' + 'x' * 80}))
+    view(rf.post('/transfer', data=b'{}', content_type='application/json'))
+    pushes = _pushes(fake_api)
+    assert pushes[1]['deviceRiskRequestId'] == 'dre_json'
+    assert pushes[2]['deviceRiskRequestId'] == 'dre_header'
+    assert pushes[3]['deviceRiskRequestId'] == 'dre_' + 'x' * 60
+    assert 'deviceRiskRequestId' not in pushes[4]
+
+    fake_api.approve(fake_api.requests()[0]['id'])
+    done = view(rf.post('/transfer', data=form, HTTP_X_TOUCHQUE_TOKEN=token))
+    assert done.status_code == 200 and json.loads(done.content)['amount'] == '5'
+
+
+def test_device_risk_required_false_own_source_silent_link_and_passkey_capable(fake_api):
+    from .silent_vectors import PROOF
+    fake_api.link('jane@acme.com')
+    tq = Touchque(Config(api_key='tq_test_key', api_secret='test_secret', base_url=fake_api.base_url))
+    rf = RequestFactory()
+    _guarded(tq, device_risk_required=True)(rf.post('/transfer', data=b'{}', content_type='application/json'))
+    _guarded(tq, device_risk=False)(rf.post('/transfer', data={'touchque_request_id': 'dre_form'},
+                                            HTTP_X_TOUCHQUE_DEVICE='dre_header'))
+    _guarded(tq, device_risk=lambda req: req.headers.get('X-Own-Device'), passkey_capable=True)(
+        rf.post('/transfer', data={'touchque_request_id': 'dre_form'}, HTTP_X_OWN_DEVICE='dre_own'))
+    _guarded(tq, silent_sign_in=True)(rf.post('/transfer', data={'touchque_request_id': 'dre_form'},
+                                              HTTP_X_TOUCHQUE_BROWSER=PROOF))
+    pushes = _pushes(fake_api)
+    assert pushes[0]['deviceRiskRequestId'] == ''
+    assert 'deviceRiskRequestId' not in pushes[1]
+    assert pushes[2]['deviceRiskRequestId'] == 'dre_own' and pushes[2]['passkeyCapable'] is True
+    assert fake_api.last_check()['deviceRiskRequestId'] == 'dre_form'
+    assert pushes[3]['parentCorrelationId']
+    assert fake_api.requests()[3]['parentCorrelationId'] == pushes[3]['parentCorrelationId']
+
+
 def test_a_first_time_qr_gets_the_address_and_user_agent_the_push_gets():
     """2FA setup context. REMOTE_ADDR is the address; X-Forwarded-For, a header anyone can send, is never read."""
     tq = FakeTouchque()
