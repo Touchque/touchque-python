@@ -21,6 +21,8 @@ from urllib.parse import urlparse
 
 import requests
 
+from .request_id import REQUEST_ID_HEADER, answered_request_id, new_request_id
+
 from .exceptions import (
     TouchqueAPIException, TouchqueApprovalError, TouchqueConfigException, TouchqueNetworkException, TouchqueTimeoutException,
     api_exception,
@@ -172,7 +174,7 @@ class TouchqueAgent:
         return self._sign({'typ': 'dpop+jwt', 'jwk': self._public_jwk}, claims)
 
     @staticmethod
-    def _error(response: 'requests.Response') -> TouchqueAPIException:
+    def _error(response: 'requests.Response', sent_request_id: Optional[str] = None) -> TouchqueAPIException:
         try:
             data = response.json()
         except ValueError:
@@ -186,6 +188,7 @@ class TouchqueAgent:
             retry_after=retry_after if isinstance(retry_after, int) else None,
             data=data,
             case_code=data.get('caseCode') if isinstance(data.get('caseCode'), str) else None,
+            request_id=answered_request_id(response.headers.get(REQUEST_ID_HEADER), data, sent_request_id, response.status_code),
         )
 
     # ── token ────────────────────────────────────────────────────────────
@@ -198,12 +201,14 @@ class TouchqueAgent:
         form = {'grant_type': 'client_credentials', 'client_assertion_type': AGENT_ASSERTION_TYPE, 'client_assertion': assertion}
         if self._scope:
             form['scope'] = self._scope
+        rid = new_request_id()
         try:
-            response = requests.post(url, data=form, headers={'DPoP': self._dpop('POST', url)}, timeout=self._timeout, allow_redirects=False)
+            response = requests.post(url, data=form, headers={'DPoP': self._dpop('POST', url), REQUEST_ID_HEADER: rid},
+                                     timeout=self._timeout, allow_redirects=False)
         except requests.exceptions.RequestException as e:
-            raise TouchqueNetworkException(f'Network Error: {e}') from e
+            raise TouchqueNetworkException(f'Network Error: {e}', request_id=rid) from e
         if response.status_code != 200:
-            raise self._error(response)
+            raise self._error(response, rid)
         data = response.json()
         self._token = {'value': data['access_token'], 'expires_at': time.time() + int(data.get('expires_in', 600))}
         return self._token['value']
@@ -218,14 +223,15 @@ class TouchqueAgent:
     def _request(self, method: str, path: str, body: Optional[Dict[str, Any]] = None, retried: bool = False) -> Dict[str, Any]:
         token = self.access_token()
         url = f'{self.base_url}{path}'
-        headers = {'Authorization': f'DPoP {token}', 'DPoP': self._dpop(method, url.split('?')[0], token)}
+        rid = new_request_id()
+        headers = {'Authorization': f'DPoP {token}', 'DPoP': self._dpop(method, url.split('?')[0], token), REQUEST_ID_HEADER: rid}
         if body is not None:
             headers['Content-Type'] = 'application/json'
         try:
             response = requests.request(method, url, data=_json(body) if body is not None else None, headers=headers,
                                         timeout=self._timeout, allow_redirects=False)
         except requests.exceptions.RequestException as e:
-            raise TouchqueNetworkException(f'Network Error: {e}') from e
+            raise TouchqueNetworkException(f'Network Error: {e}', request_id=rid) from e
         if response.status_code == 401 and not retried:
             try:
                 code = response.json().get('code')
@@ -235,7 +241,7 @@ class TouchqueAgent:
                 self._token = None
                 return self._request(method, path, body, retried=True)
         if response.status_code >= 300:
-            raise self._error(response)
+            raise self._error(response, rid)
         return response.json()
 
     def me(self) -> Dict[str, Any]:

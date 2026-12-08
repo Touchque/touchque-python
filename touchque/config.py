@@ -1,4 +1,5 @@
 import os
+from typing import Callable, Optional
 from urllib.parse import urlparse
 
 from .exceptions import TouchqueConfigException
@@ -29,11 +30,17 @@ class Config:
         api_secret: str = None,
         base_url: str = None,
         timeout: int = 10000,
+        request_id: Optional[Callable[[], Optional[str]]] = None,
     ):
         """
         Falls back to the environment when an argument is omitted:
         ``TQ_API_KEY``, ``TQ_API_SECRET``, ``TQ_API_URL`` (default
         ``https://api.touchque.com``).
+
+        ``request_id``: returns your own request id for the current call, sent as
+        ``X-Request-Id`` (1-64 of ``A-Z a-z 0-9 . _ -``). Called once per API request.
+        When it is omitted, returns nothing or returns an invalid id, the SDK sends
+        ``rq_`` and 16 random characters.
         """
         api_key = api_key if api_key is not None else os.environ.get("TQ_API_KEY")
         api_secret = api_secret if api_secret is not None else os.environ.get("TQ_API_SECRET")
@@ -54,3 +61,4 @@ class Config:
         self.api_secret = api_secret
         self.base_url = base_url.rstrip('/')
         self.timeout = timeout
+        self.request_id = request_id

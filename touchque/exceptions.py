@@ -24,6 +24,7 @@ class TouchqueAPIException(TouchqueException):
         retry_after: Optional[int] = None,
         data: Optional[Dict[str, Any]] = None,
         case_code: Optional[str] = None,
+        request_id: Optional[str] = None,
     ):
         super().__init__(message, data=data)
         #: HTTP status code (e.g. 404, 429, 423).
@@ -37,10 +38,13 @@ class TouchqueAPIException(TouchqueException):
         self.attempts_left = attempts_left
         #: Seconds to wait before retrying (429 / 423, 503 ``risk_unavailable``).
         self.retry_after = retry_after
-        #: "Why?" case code of a refusal (``K7P-2QX``): show it to the user
-        #: ("Tell your support team: K7P-2QX"); your team opens the decision by it
-        #: in the dashboard. ``None`` for other errors.
+        #: The code to show the user ("Tell support: OR-7K2P-9QXM"): a refusal's "Why?"
+        #: case code (``K7P-2QX``), or a 5xx error's case code (``TQ-...``, ``OR-...``);
+        #: your team opens it in the dashboard. ``None`` when the answer has none.
         self.case_code = case_code
+        #: The call's ``X-Request-Id`` (Touchque's answer header, else the body's, else
+        #: the one sent): log it; your team can search it in the dashboard.
+        self.request_id = request_id
 
 
 class TouchqueFeatureException(TouchqueAPIException):
@@ -142,7 +146,11 @@ def api_exception(message: str, **kwargs: Any) -> TouchqueAPIException:
 
 class TouchqueNetworkException(TouchqueException):
     """Raised when the request never reached the API (DNS, connection, timeout)."""
-    pass
+
+    def __init__(self, message: str, data: Optional[Dict[str, Any]] = None, request_id: Optional[str] = None):
+        super().__init__(message, data=data)
+        #: The ``X-Request-Id`` the SDK sent: log it.
+        self.request_id = request_id
 
 
 class TouchqueTimeoutException(TouchqueException):

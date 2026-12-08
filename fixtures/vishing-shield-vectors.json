@@ -14,6 +14,21 @@
       { "name": "nothingDetectable", "fields": { "call": "na", "capture": "na", "remote": "na" }, "expected": "call=na;capture=na;remote=na", "coaching": false }
     ]
   },
+  "callState": {
+    "description": "The call bucket from the moments the app looked (seconds; the last look is the approval). A call that ends while the app sleeps is dated to the last look that still saw it, never to the wake-up. endedAt is what the app stores as the last call end.",
+    "windowSeconds": 600,
+    "cases": [
+      { "name": "callGoingOn", "looks": [{ "at": 0, "active": true }, { "at": 30, "active": true }], "expected": { "call": "active", "endedAt": null } },
+      { "name": "endSeenLive", "looks": [{ "at": 0, "active": true }, { "at": 15, "active": true }, { "at": 30, "active": true }, { "at": 40, "active": false }, { "at": 300, "active": false }], "expected": { "call": "recent", "endedAt": 30 } },
+      { "name": "callFromHoursAgoSeenOnWake", "looks": [{ "at": 0, "active": true }, { "at": 7200, "active": false }, { "at": 7210, "active": false }], "expected": { "call": "none", "endedAt": 0 } },
+      { "name": "endSeenLateCallStillRecent", "looks": [{ "at": 0, "active": true }, { "at": 500, "active": true }, { "at": 900, "active": false }, { "at": 950, "active": false }], "expected": { "call": "recent", "endedAt": 500 } },
+      { "name": "windowEdge", "looks": [{ "at": 0, "active": true }, { "at": 5, "active": false }, { "at": 600, "active": false }], "expected": { "call": "recent", "endedAt": 0 } },
+      { "name": "windowOver", "looks": [{ "at": 0, "active": true }, { "at": 5, "active": false }, { "at": 601, "active": false }], "expected": { "call": "none", "endedAt": 0 } },
+      { "name": "noCallSeen", "looks": [{ "at": 0, "active": false }, { "at": 60, "active": false }], "expected": { "call": "none", "endedAt": null } },
+      { "name": "clockWentBack", "looks": [{ "at": 1000, "active": true }, { "at": 1010, "active": false }, { "at": 900, "active": false }], "expected": { "call": "none", "endedAt": 1000 } },
+      { "name": "secondCallOn", "looks": [{ "at": 0, "active": true }, { "at": 100, "active": false }, { "at": 200, "active": true }], "expected": { "call": "active", "endedAt": 0 } }
+    ]
+  },
   "messages": [
     { "name": "ctx", "format": "touchque-ctx:v1\\n{requestId}\\n{ctx}", "requestId": "3f2a9c1e-5b7d-4e8a-9c0f-1a2b3c4d5e6f", "ctx": "call=active;capture=0;remote=na", "expected": "touchque-ctx:v1\n3f2a9c1e-5b7d-4e8a-9c0f-1a2b3c4d5e6f\ncall=active;capture=0;remote=na" },
     { "name": "reconfirm", "format": "touchque-reconfirm:v1\\n{requestId}\\n{ctx}", "requestId": "3f2a9c1e-5b7d-4e8a-9c0f-1a2b3c4d5e6f", "ctx": "call=none;capture=0;remote=0", "expected": "touchque-reconfirm:v1\n3f2a9c1e-5b7d-4e8a-9c0f-1a2b3c4d5e6f\ncall=none;capture=0;remote=0" },
