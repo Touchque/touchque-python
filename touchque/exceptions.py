@@ -38,9 +38,10 @@ class TouchqueAPIException(TouchqueException):
         self.attempts_left = attempts_left
         #: Seconds to wait before retrying (429 / 423, 503 ``risk_unavailable``).
         self.retry_after = retry_after
-        #: The code to show the user ("Tell support: OR-7K2P-9QXM"): a refusal's "Why?"
-        #: case code (``K7P-2QX``), or a 5xx error's case code (``TQ-...``, ``OR-...``);
-        #: your team opens it in the dashboard. ``None`` when the answer has none.
+        #: The code to show the user ("Tell support: 7K2-P9Q-XMB"): a refusal's "Why?"
+        #: case code (``K7P-2QX``), or a 5xx answer's error code (9 characters,
+        #: XXX-XXX-XXX); your team opens it in the dashboard. ``None`` when the answer
+        #: has none.
         self.case_code = case_code
         #: The call's ``X-Request-Id`` (Touchque's answer header, else the body's, else
         #: the one sent): log it; your team can search it in the dashboard.
@@ -52,8 +53,8 @@ class TouchqueFeatureException(TouchqueAPIException):
 
     ``reason``:
 
-    - ``not_in_plan`` -- not in its plan (``feature_not_in_plan``): an owner or
-      admin adds it in the Touchque dashboard;
+    - ``not_in_plan`` -- not in its plan (``feature_not_in_plan``): Touchque
+      turns modules on, so ask Touchque support (support.touchque.com);
     - ``read_only`` -- being turned off (``feature_read_only``): reads still work
       for 14 days, changes are refused;
     - ``off`` -- switched off on this Touchque deployment (``feature_off``).

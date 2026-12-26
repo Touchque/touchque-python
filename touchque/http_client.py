@@ -11,7 +11,7 @@ from .config import Config
 from .exceptions import TouchqueAPIException, TouchqueNetworkException, api_exception
 from .request_id import REQUEST_ID_HEADER, answered_request_id, outgoing_request_id
 
-SDK_VERSION = '6.2.0'
+SDK_VERSION = '6.2.1'
 
 def _query_value(value: Any) -> Any:
     # The API reads only 'true' / 'false'; urlencode would send Python's 'True' / 'False'.

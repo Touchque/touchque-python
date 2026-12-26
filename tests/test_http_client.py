@@ -122,22 +122,22 @@ def test_request_id_provider_is_used_when_valid(mock_post):
 @patch("touchque.http_client.requests.post")
 def test_5xx_error_carries_case_code_and_answered_request_id(mock_post):
     mock_post.return_value = _response_with(
-        500, {"error": "internal_error", "caseCode": "OR-7K2P-9QXM", "requestId": "body-id"}, {"X-Request-Id": "header-id"})
+        500, {"error": "internal_error", "caseCode": "7K2-P9Q-XMB", "requestId": "body-id"}, {"X-Request-Id": "header-id"})
     with pytest.raises(TouchqueAPIException) as exc_info:
         make_client().post("/login/request", {})
     assert exc_info.value.status == 500
-    assert exc_info.value.case_code == "OR-7K2P-9QXM"
+    assert exc_info.value.case_code == "7K2-P9Q-XMB"
     assert exc_info.value.request_id == "header-id"
 
 
 @patch("touchque.http_client.requests.post")
 def test_request_id_falls_back_to_body_then_to_the_id_sent(mock_post):
     client = make_client(request_id=lambda: "mine-1")
-    mock_post.return_value = _response_with(502, {"caseCode": "TQ-AAAA-BBBB", "requestId": "body-id"})
+    mock_post.return_value = _response_with(502, {"caseCode": "AAA-BBB-CCC", "requestId": "body-id"})
     with pytest.raises(TouchqueAPIException) as from_body:
         client.post("/x", {})
     assert from_body.value.request_id == "body-id"
-    assert from_body.value.case_code == "TQ-AAAA-BBBB"
+    assert from_body.value.case_code == "AAA-BBB-CCC"
     # A 4xx body's requestId is an approval request's id, never the X-Request-Id.
     mock_post.return_value = _response_with(403, {"code": "blocked", "requestId": "login-1"})
     with pytest.raises(TouchqueAPIException) as sent:

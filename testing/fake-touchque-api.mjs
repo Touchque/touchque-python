@@ -16,7 +16,7 @@
 // 1-64 of [A-Za-z0-9._-], else a new `fk_` id. GET /__test/request-ids lists
 // { method, path, requestId } (the header as sent, or null) of every signed call.
 // /__test/opts { serverError: true } answers every signed call 500
-// { error: 'internal_error', message, caseCode: 'OR-7K2P-9QXM', requestId }, as the API's 5xx does.
+// { error: 'internal_error', message, caseCode: '7K2-P9Q-XMB', requestId }, as the API's 5xx does.
 //
 // Feature gate: /__test/opts { featureRefused: 'feature_not_in_plan' | 'feature_read_only' | 'feature_off',
 // feature } makes every signed call answer 403 { error, feature, message } until it is set to null.
@@ -2052,7 +2052,7 @@ const server = http.createServer((req, res) => {
       state.calls.push({ method: req.method, path, url: req.url, body });
       state.requestIds.push({ method: req.method, path, requestId: typeof sentId === 'string' ? sentId : null });
       if (state.opts.serverError) {
-        return send(res, 500, { error: 'internal_error', message: 'Something went wrong on our side.', caseCode: 'OR-7K2P-9QXM', requestId });
+        return send(res, 500, { error: 'internal_error', message: 'Something went wrong on our side.', caseCode: '7K2-P9Q-XMB', requestId });
       }
       // The feature gate (opts { featureRefused, feature }): every signed call answers it, as the API does.
       if (state.opts.featureRefused) {
